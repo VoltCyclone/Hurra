@@ -3,6 +3,7 @@
 add_library(kmbox_commands STATIC
     kmbox_commands.c
     ferrum_engine.c
+    makcu_engine.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../ferrum-parser/ferrum_parse.c
 )
 

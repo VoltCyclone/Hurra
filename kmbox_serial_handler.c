@@ -18,6 +18,7 @@
 #include "dcp_helpers.h"
 #include "fast_protocol.h"
 #include "lib/kmbox-commands/ferrum_engine.h"
+#include "lib/kmbox-commands/makcu_engine.h"
 #include "pico/stdlib.h"
 #include "hardware/uart.h"
 #include "hardware/irq.h"
@@ -516,6 +517,22 @@ static void ferrum_kb_report(const uint8_t report[8]) {
     g_kb_pending_valid = !usb_hid_send_composed_keyboard(g_kb_pending);
 }
 
+static void makcu_move(int32_t x, int32_t y) {
+    ferrum_move(x, y, false);
+}
+
+static const makcu_platform_t g_makcu_platform = {
+    .send = host_text_send,
+    .move = makcu_move,
+    .wheel = ferrum_wheel,
+};
+
+// Physical input goes to whichever text engine is active.
+static void host_physical(uint8_t kind, int32_t a, int32_t b, int32_t c) {
+    ferrum_engine_physical(kind, a, b, c);
+    makcu_engine_physical(kind, a, b, c);
+}
+
 static const ferrum_platform_t g_ferrum_platform = {
     .send = host_text_send,
     .has_device = ferrum_has_device,
@@ -693,8 +710,12 @@ static bool __not_in_flash_func(process_fast_command)(const uint8_t *pkt) {
             if (pkt[1] <= HOST_DIALECT_MAKCU) {
                 g_host_dialect = pkt[1];
                 ferrum_engine_set_active(pkt[1] == HOST_DIALECT_FERRUM);
+                makcu_engine_set_active(pkt[1] == HOST_DIALECT_MAKCU);
             }
-            if (pkt[2] & HOST_SESSION_RESET) ferrum_engine_session_reset();
+            if (pkt[2] & HOST_SESSION_RESET) {
+                ferrum_engine_session_reset();
+                makcu_engine_session_reset();
+            }
             return true;
 
         case FAST_CMD_SET_HUMAN:
@@ -1053,10 +1074,14 @@ static uint16_t process_text_commands(uint32_t now_ms, uint16_t budget) {
             // with an uppercase letter; the bridge forwards Ferrum lines
             // normalized, and no Ferrum command does.
             bool link_line = line[0] >= 'A' && line[0] <= 'Z';
+            // MAKCU: "km..." text, or "X km..." for the bridge's binary frames.
+            bool makcu_line = line[0] == 'k' || (len >= 2 && line[0] == 'X' && line[1] == ' ');
             if (g_host_dialect == HOST_DIALECT_FERRUM && !link_line) {
                 ferrum_engine_line(line, len, now_ms);
+            } else if (g_host_dialect == HOST_DIALECT_MAKCU && makcu_line) {
+                makcu_engine_line(line, len, now_ms);
             } else if (!handle_text_command(line, len, now_ms) &&
-                       g_host_dialect != HOST_DIALECT_FERRUM) {
+                       g_host_dialect == HOST_DIALECT_KMBOX) {
                 kmbox_process_serial_line(line, len, "\n", 1, now_ms);
             }
         }
@@ -1127,6 +1152,8 @@ void kmbox_serial_init(void) {
     kmbox_commands_init();
     kmbox_set_output_callback(legacy_reply_write);
     ferrum_engine_init(&g_ferrum_platform);
+    makcu_engine_init(&g_makcu_platform);
+    kmbox_set_physical_observer(host_physical);
     kmbox_update_states(g_last_data_time_ms);
     
     // Set initial LED
@@ -1340,6 +1367,7 @@ void kmbox_serial_task(void) {
     // Update button states
     kmbox_update_states(now_ms);
     ferrum_engine_task(now_ms);
+    makcu_engine_task(now_ms);
     if (g_kb_pending_valid) g_kb_pending_valid = !usb_hid_send_composed_keyboard(g_kb_pending);
     tx_service();
 }

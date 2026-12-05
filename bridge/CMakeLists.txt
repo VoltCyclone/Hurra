@@ -114,8 +114,7 @@ endif()
 # Makcu protocol (Metro only)
 if(ENABLE_MAKCU_PROTOCOL)
     list(APPEND BRIDGE_SOURCES
-        core1_translator.c
-        makcu_translator.c
+        makcu_session.c
     )
 endif()
 
@@ -170,11 +169,6 @@ if(ENABLE_TFT_DISPLAY)
         hardware_i2c
         hardware_pwm
     )
-endif()
-
-# Makcu needs multicore
-if(ENABLE_MAKCU_PROTOCOL)
-    list(APPEND BRIDGE_LIBS pico_multicore)
 endif()
 
 target_link_libraries(kmbox_bridge ${BRIDGE_LIBS})

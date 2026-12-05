@@ -1575,6 +1575,18 @@ void kmbox_set_button(kmbox_button_t button, bool pressed, bool timed_release, u
     b->is_pressed = (g_kmbox_state.physical_buttons & (1u << button)) && !b->is_locked;
 }
 
+uint8_t kmbox_get_injected_buttons(void)
+{
+    // Software-pressed buttons: forced presses, clicks in their press phase,
+    // and buttons carried by fast move packets.
+    uint8_t m = __atomic_load_n(&g_injected_buttons, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < KMBOX_BUTTON_COUNT; i++) {
+        const button_state_t *b = &g_kmbox_state.buttons[i];
+        if (b->is_forced && b->is_pressed) m |= (uint8_t)(1u << i);
+    }
+    return m;
+}
+
 void kmbox_set_button_lock(kmbox_button_t button, bool locked)
 {
     set_button_lock(button, locked);
