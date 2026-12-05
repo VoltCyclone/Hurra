@@ -449,12 +449,13 @@ extern void process_kbd_report(const hid_keyboard_report_t *report);
 // Bit N is set if byte value N is a valid fast command start byte.
 // Excludes 0x0A (\n) and 0x0D (\r) to avoid text protocol conflict.
 static const uint32_t g_fast_cmd_bitmap[8] = {
-    // Bits 0-31:   commands 0x01-0x0F (excluding 0x0A, 0x0D)
+    // Bits 0-31:   commands 0x01-0x1F (never 0x0A/0x0D: those are '\n'/'\r')
     //   0x01 MOUSE_MOVE, 0x02 MOUSE_CLICK, 0x07 SMOOTH_MOVE, 0x08 SMOOTH_CONFIG,
-    //   0x09 SMOOTH_CLEAR, 0x0B MULTI_MOVE, 0x0C KEY_COMBO, 0x0E INFO_EXT, 0x0F CYCLE_HUMAN
+    //   0x09 SMOOTH_CLEAR, 0x0B MULTI_MOVE, 0x0C KEY_COMBO, 0x0E INFO_EXT, 0x0F CYCLE_HUMAN,
+    //   0x10 SET_HUMAN, 0x11 INFO_REQUEST, 0x12 TIMED_MOVE
     (1u << 0x01) | (1u << 0x02) | (1u << 0x07) | (1u << 0x08) |
     (1u << 0x09) | (1u << 0x0B) | (1u << 0x0C) | (1u << 0x0E) | (1u << 0x0F) |
-    (1u << FAST_CMD_SET_HUMAN) | (1u << FAST_CMD_INFO_REQUEST),
+    (1u << FAST_CMD_SET_HUMAN) | (1u << FAST_CMD_INFO_REQUEST) | (1u << FAST_CMD_TIMED_MOVE),
     // Bits 32-63:  Xbox commands 0x20-0x28
     (1u << (0x20 - 32)) | (1u << (0x22 - 32)) | (1u << (0x23 - 32)) |
     (1u << (0x27 - 32)) | (1u << (0x28 - 32)),
@@ -1330,7 +1331,8 @@ void kmbox_send_xbox_status_to_bridge(void) {
 
     uint8_t status_pkt[8] = {
         FAST_CMD_XBOX_STATUS,
-        1,                                      // console_mode = true
+        FAST_XBOX_STATUS_CONSOLE_MODE,          // console_mode = true; also marks the
+                                                // packet as binary for the bridge
         auth_complete,
         (uint8_t)(buttons & 0xFF),
         (uint8_t)((buttons >> 8) & 0xFF),

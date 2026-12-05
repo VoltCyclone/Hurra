@@ -44,9 +44,18 @@ bool hw_uart_init(uint tx_pin, uint rx_pin, uint baud);
  * 
  * @param data Data to send
  * @param len Length of data
- * @return true if queued successfully
+ * @return true if queued; false if args are invalid or the previous DMA
+ *         transfer is still running (the data is NOT sent)
  */
 bool hw_uart_send(const uint8_t *data, size_t len);
+
+/**
+ * Send data via UART TX, first waiting for any in-flight DMA transfer.
+ * The wait is bounded by one TX buffer drain (~1.7 ms worst case at 3 Mbaud).
+ *
+ * @return false only for invalid args
+ */
+bool hw_uart_send_wait(const uint8_t *data, size_t len);
 
 /**
  * Send a single byte (blocking if necessary)

@@ -184,6 +184,13 @@ bool hw_uart_send(const uint8_t *data, size_t len) {
     return true;
 }
 
+bool hw_uart_send_wait(const uint8_t *data, size_t len) {
+    // DMA always completes (at most HW_UART_TX_BUFFER_SIZE bytes, ~1.7 ms at
+    // 3 Mbaud; one 8-byte packet is ~27 us), so this wait is bounded.
+    hw_uart_tx_wait();
+    return hw_uart_send(data, len);
+}
+
 void hw_uart_putc(uint8_t c) {
     // Control text must follow queued binary DMA data, never interleave with it.
     hw_uart_tx_wait();
