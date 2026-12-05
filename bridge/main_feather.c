@@ -5,7 +5,9 @@
  * No TFT, no tracker, no Makcu. Just CDC -> Wire Protocol -> KMBox.
  *
  * Architecture:
- *   PC (km.move text) -> USB CDC -> Feather RP2350 -> UART0 (fixed-size fast protocol) -> KMBox
+ *   PC (Ferrum KM API text) -> USB CDC -> Feather RP2350 -> UART0 -> KMBox
+ *   The feather owns the echo and prompt; Board 1 runs the commands and
+ *   returns results and callbacks as FAST_RSP_HOST_TEXT frames.
  *
  * Wiring:
  *   Feather GPIO 0 (UART0 TX) -> KMBox GPIO 9 (UART1 RX)
@@ -25,8 +27,10 @@
 #include "config.h"
 #include "hw_uart.h"
 #include "latency_tracker.h"
-#include "ferrum_protocol.h"
-#include "ferrum_translator.h"
+#include "ferrum_session.h"
+#include "ferrum_parse.h"
+#include "host_link.h"
+#include "pico/stdio_usb.h"
 #include "neopixel_dma.h"
 #include "fast_commands.h"
 #include "kmbox_commands.h"
@@ -53,17 +57,6 @@ static uint32_t kmbox_last_ping_time = 0;
 #define KMBOX_INITIAL_DELAY_MS   500
 
 // ============================================================================
-// Ferrum Line Buffer
-// ============================================================================
-
-static char ferrum_line[256];
-static uint8_t ferrum_idx = 0;
-
-// Text command buffer (for native KMBox text commands)
-static char cmd_buffer[128];
-static uint8_t cmd_buffer_idx = 0;
-
-// ============================================================================
 // UART Helpers
 // ============================================================================
 
@@ -72,139 +65,118 @@ static inline bool send_fast_packet(const uint8_t *data, size_t len) {
 }
 
 // ============================================================================
-// CDC RX Task — Parse Ferrum and KMBox text, emit fixed-size fast packets
+// PC side — Ferrum KM API session (ferrum_session.c)
 // ============================================================================
 
-static void handle_text_command(const char *cmd) {
-    int x, y;
-    if (kmbox_parse_move_command(cmd, &x, &y)) {
-        input_classifier_record_move((int16_t)x, (int16_t)y);
-        uint8_t pkt[FAST_CMD_PACKET_SIZE];
-        size_t len = fast_build_mouse_move(pkt, (int16_t)x, (int16_t)y, 0, 0);
-        send_fast_packet(pkt, len);
-        return;
+static void pc_write(const void *data, size_t len) {
+    if (!tud_cdc_connected()) return;
+    const uint8_t *p = data;
+    while (len) {
+        uint32_t n = tud_cdc_write(p, len);
+        if (n == 0) {
+            // CDC TX FIFO full: let TinyUSB drain it.
+            tud_task();
+            if (!tud_cdc_connected()) return;
+            continue;
+        }
+        p += n;
+        len -= n;
     }
+}
 
-    // Forward other text commands as-is to KMBox via UART
-    hw_uart_puts(cmd);
-    hw_uart_putc('\n');
+static bool board1_line(const char *line, size_t len) {
+    // One DMA transfer per line, queued behind any transfer in flight.
+    uint8_t buf[FERRUM_LINE_MAX + 1];
+    if (len > FERRUM_LINE_MAX) return false;
+    memcpy(buf, line, len);
+    buf[len] = '\n';
+    hw_uart_tx_wait();
+    return hw_uart_send(buf, len + 1);
+}
+
+static void on_move(int32_t x, int32_t y) {
+    if (x < INT16_MIN) x = INT16_MIN;
+    if (x > INT16_MAX) x = INT16_MAX;
+    if (y < INT16_MIN) y = INT16_MIN;
+    if (y > INT16_MAX) y = INT16_MAX;
+    input_classifier_record_move((int16_t)x, (int16_t)y);
+}
+
+// Native KMBox text ("M x,y", "W n", "B mask") is not Ferrum syntax, so the
+// session hands it over as JUNK; Board 1 parses it. No PC output either way.
+static void junk_line(const char *line, size_t len) {
+    if (len && (line[0] == 'M' || line[0] == 'W' || line[0] == 'B')) board1_line(line, len);
+}
+
+static const ferrum_session_io_t ferrum_io = {
+    .pc_write = pc_write,
+    .board1_line = board1_line,
+    .on_move = on_move,
+    .junk_line = junk_line,
+};
+
+static void send_host_session(bool reset) {
+    uint8_t pkt[FAST_CMD_PACKET_SIZE];
+    fast_build_host_session(pkt, HOST_DIALECT_FERRUM, reset ? HOST_SESSION_RESET : 0);
+    hw_uart_tx_wait();
+    send_fast_packet(pkt, sizeof(pkt));
 }
 
 static void cdc_rx_task(void) {
-    static uint8_t response_buffer[256];
-    static uint16_t response_idx = 0;
-    static uint32_t last_flush_time = 0;
-
-    if (!tud_cdc_connected() || !tud_cdc_available()) {
-        return;
+    static bool was_connected;
+    bool connected = tud_cdc_connected();
+    if (connected && !was_connected) {
+        // The PC opened the port: echo back to its default, ferrum.output off.
+        ferrum_session_port_open();
+        send_host_session(true);
     }
+    was_connected = connected;
 
-    uint8_t buf[2048];
-    uint32_t count = tud_cdc_read(buf, sizeof(buf));
-    if (count == 0) return;
-
-    for (uint32_t i = 0; i < count; i++) {
-        uint8_t b = buf[i];
-
-        // Ferrum text commands (km.* format)
-        if (ferrum_idx == 0 && b == 'k') { ferrum_line[ferrum_idx++] = b; continue; }
-        if (ferrum_idx == 1 && b == 'm') { ferrum_line[ferrum_idx++] = b; continue; }
-        if (ferrum_idx == 2 && b == '.') { ferrum_line[ferrum_idx++] = b; continue; }
-
-        if (ferrum_idx > 0) {
-            if (b == '\r' || b == '\n') {
-                ferrum_line[ferrum_idx] = '\0';
-
-                ferrum_translated_t translated;
-                if (ferrum_translate_line(ferrum_line, ferrum_idx, &translated)) {
-                    if (translated.length > 0) {
-                        if (translated.buffer[0] == FAST_CMD_MOUSE_MOVE &&
-                            translated.length == FAST_CMD_PACKET_SIZE) {
-                            int16_t mx = (int16_t)(translated.buffer[1] | (translated.buffer[2] << 8));
-                            int16_t my = (int16_t)(translated.buffer[3] | (translated.buffer[4] << 8));
-                            input_classifier_record_move(mx, my);
-                        }
-                        send_fast_packet(translated.buffer, translated.length);
-                    }
-                    if (translated.needs_response && tud_cdc_connected()) {
-                        const char *resp = FERRUM_RESPONSE;
-                        size_t resp_len = strlen(resp);
-                        if (response_idx + resp_len < sizeof(response_buffer)) {
-                            memcpy(&response_buffer[response_idx], resp, resp_len);
-                            response_idx += resp_len;
-                        }
-                    }
-                } else {
-                    // Invalid Ferrum command, try as native text
-                    ferrum_line[ferrum_idx] = '\0';
-                    handle_text_command(ferrum_line);
-                }
-                ferrum_idx = 0;
-                continue;
-            }
-
-            if (ferrum_idx < sizeof(ferrum_line) - 1) {
-                ferrum_line[ferrum_idx++] = b;
-            } else {
-                ferrum_idx = 0;
-            }
-            continue;
-        }
-
-        // Regular text command handling (KMBox native: M, W, B, P, etc.)
-        if (b >= 0x20 && b <= 0x7E) {
-            if (cmd_buffer_idx < sizeof(cmd_buffer) - 1) {
-                cmd_buffer[cmd_buffer_idx++] = b;
-            }
-            continue;
-        }
-
-        if (b == '\r' || b == '\n') {
-            if (cmd_buffer_idx > 0) {
-                cmd_buffer[cmd_buffer_idx] = '\0';
-                handle_text_command(cmd_buffer);
-                cmd_buffer_idx = 0;
-            }
-            continue;
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+    if (connected && tud_cdc_available()) {
+        uint8_t buf[256];
+        size_t space = ferrum_session_space();
+        if (space > sizeof(buf)) space = sizeof(buf);
+        if (space) {
+            uint32_t count = tud_cdc_read(buf, (uint32_t)space);
+            ferrum_session_input(buf, count);
         }
     }
-
-    // Flush buffered responses
-    uint32_t now = time_us_32();
-    bool should_flush = (response_idx > 0) &&
-                       ((response_idx >= sizeof(response_buffer) * 3 / 4) ||
-                        ((now - last_flush_time) >= 5000));
-
-    if (should_flush && tud_cdc_connected()) {
-        tud_cdc_write(response_buffer, response_idx);
-        tud_cdc_write_flush();
-        response_idx = 0;
-        last_flush_time = now;
-    }
+    ferrum_session_task(now);
+    tud_cdc_write_flush();
 }
 
 // ============================================================================
-// UART RX Task — Read fixed-size responses from KMBox
+// UART RX Task — Board 1 responses and PC text frames
 // ============================================================================
 
 static void uart_rx_task(void) {
     // Keep parser state across DMA reads; a UART packet need not arrive in one batch.
     static uint8_t packet[FAST_CMD_PACKET_SIZE];
     static uint8_t packet_idx;
-    static char line[128];
-    static size_t line_len;
     static uint32_t packet_started_ms;
+    static host_link_rx_t frame;
     uint8_t batch[128];
     size_t n = hw_uart_read(batch, sizeof(batch));
     if (hw_uart_rx_take_loss()) {
         packet_idx = 0;
-        line_len = 0;
+        host_link_rx_reset(&frame);
     }
     if (n == 0) return;
     uint32_t now = to_ms_since_boot(get_absolute_time());
     if (packet_idx && now - packet_started_ms > 100) packet_idx = 0;
     for (size_t i = 0; i < n; i++) {
         uint8_t c = batch[i];
+        int f = host_link_rx(&frame, c);
+        if (f != HOST_LINK_NONE) {
+            if (f == HOST_LINK_FRAME) {
+                kmbox_last_rx_time = now;
+                bridge_conn_state = BRIDGE_CONNECTED;
+                if (frame.kind == HOST_TEXT_RESULT) ferrum_session_result(frame.buf, frame.len);
+                else pc_write(frame.buf, frame.len);
+            }
+            continue;
+        }
         if (packet_idx) {
             packet[packet_idx++] = c;
             if (packet_idx == sizeof(packet)) {
@@ -214,24 +186,15 @@ static void uart_rx_task(void) {
             }
             continue;
         }
-        // Feather only requests ping replies. Other bytes are text, including CR/LF.
+        // Feather only requests ping replies. Board 1's status text lines
+        // (KMBOX_*) are link chatter, not PC output.
         if (c == FAST_CMD_RESPONSE || c == FAST_CMD_PING) {
             packet_idx = 1;
             packet[0] = c;
             packet_started_ms = now;
-        } else if (c == '\r' || c == '\n') {
-            if (line_len) {
-                kmbox_last_rx_time = now;
-                bridge_conn_state = BRIDGE_CONNECTED;
-                if (tud_cdc_connected()) {
-                    tud_cdc_write(line, line_len);
-                    tud_cdc_write_str("\r\n");
-                    tud_cdc_write_flush();
-                }
-                line_len = 0;
-            }
-        } else if (c >= 0x20 && c <= 0x7E && line_len < sizeof(line)) {
-            line[line_len++] = (char)c;
+        } else if (c == '\n') {
+            kmbox_last_rx_time = now;
+            bridge_conn_state = BRIDGE_CONNECTED;
         }
     }
 }
@@ -255,6 +218,8 @@ static void connection_task(void) {
         uint8_t pkt[FAST_CMD_PACKET_SIZE];
         fast_build_ping(pkt);
         send_fast_packet(pkt, sizeof(pkt));
+        // Restate the dialect: Board 1 may have rebooted since the last one.
+        send_host_session(false);
     }
 
     // Evaluate input classification (~1Hz)
@@ -312,6 +277,9 @@ int main(void) {
     set_sys_clock_khz(240000, true);
 
     stdio_init_all();
+    // The CDC port is the PC's Ferrum channel: debug printf must not reach
+    // it. The USB stdio driver stays linked for the 1200-baud reset.
+    stdio_set_driver_enabled(&stdio_usb, false);
     sleep_ms(100);
 
     // GPIO init
@@ -333,8 +301,8 @@ int main(void) {
     // Latency tracking
     latency_tracker_init();
 
-    // Ferrum translator
-    ferrum_translator_init();
+    // Ferrum session (PC side)
+    ferrum_session_init(&ferrum_io);
 
     // TinyUSB
     tusb_init();
@@ -345,8 +313,6 @@ int main(void) {
     kmbox_last_ping_time = boot_time;
     sleep_ms(KMBOX_INITIAL_DELAY_MS);
 
-    bool startup_msg_sent = false;
-
     // Main loop — minimal, latency-focused
     while (1) {
         tud_task();
@@ -355,20 +321,6 @@ int main(void) {
         connection_task();
         heartbeat_task();
         neopixel_status_task();
-
-        // Startup message once CDC connects
-        if (tud_cdc_connected() && !startup_msg_sent) {
-            sleep_ms(100);
-            printf("\n=== KMBox Feather Bridge v3.0 ===\n");
-            printf("Wire Protocol v2 (minimal latency)\n");
-            printf("Clock: %lu MHz\n", clock_get_hz(clk_sys) / 1000000);
-            printf("UART: HW UART0 @ %d baud (DMA)\n", UART_BAUD);
-            printf("  TX: GPIO%d -> KMBox RX\n", UART_TX_PIN);
-            printf("  RX: GPIO%d <- KMBox TX\n", UART_RX_PIN);
-            printf("Protocols: KMBox text, Ferrum text\n");
-            printf("Waiting for KMBox...\n\n");
-            startup_msg_sent = true;
-        }
 
         tight_loop_contents();
     }

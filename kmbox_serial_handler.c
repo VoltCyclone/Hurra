@@ -899,7 +899,7 @@ static bool handle_text_command(const char *line, size_t len, uint32_t now_ms) {
     
     // Echo: E<data>
     if (len >= 2 && line[0] == 'E') {
-        char response[KMBOX_CMD_BUFFER_SIZE + 8];
+        char response[HOST_LINE_MAX + 8];
         snprintf(response, sizeof(response), "ECHO:%s", line + 1);
         kmbox_send_response(response);
         return true;
@@ -1049,12 +1049,14 @@ static uint16_t process_text_commands(uint32_t now_ms, uint16_t budget) {
         processed++;
         if (len > 0) {
             mark_activity(now_ms);
-            if (g_host_dialect == HOST_DIALECT_FERRUM) {
-                // Every Ferrum line gets the engine (KMBOX_* link lines start
-                // with 'K', which no Ferrum command does after normalization).
-                if (strncmp(line, "KMBOX_", 6) != 0 || !handle_text_command(line, len, now_ms))
-                    ferrum_engine_line(line, len, now_ms);
-            } else if (!handle_text_command(line, len, now_ms)) {
+            // Link and native lines (KMBOX_*, P, ETEST, "M x,y", ...) start
+            // with an uppercase letter; the bridge forwards Ferrum lines
+            // normalized, and no Ferrum command does.
+            bool link_line = line[0] >= 'A' && line[0] <= 'Z';
+            if (g_host_dialect == HOST_DIALECT_FERRUM && !link_line) {
+                ferrum_engine_line(line, len, now_ms);
+            } else if (!handle_text_command(line, len, now_ms) &&
+                       g_host_dialect != HOST_DIALECT_FERRUM) {
                 kmbox_process_serial_line(line, len, "\n", 1, now_ms);
             }
         }

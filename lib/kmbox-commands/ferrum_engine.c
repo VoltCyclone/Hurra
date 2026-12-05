@@ -28,7 +28,7 @@ static uint8_t g_output_seq;
 
 // API tweaks (RAM only: there is no Ferrum app here to save them)
 static uint32_t g_move_multiplier = FERRUM_DEC_ONE;
-static bool g_mouse_rendering;
+static bool g_mouse_rendering = true;   // spec default: enabled
 static bool g_no_baseline_frame;
 static bool g_no_button_release;
 static int64_t g_move_rem_x, g_move_rem_y;

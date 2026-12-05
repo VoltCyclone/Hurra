@@ -4,7 +4,6 @@
 
 #include "core1_translator.h"
 #include "makcu_translator.h"
-#include "ferrum_translator.h"
 #include "pico/multicore.h"
 #include "pico/sync.h"
 #include <string.h>

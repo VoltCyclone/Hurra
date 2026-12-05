@@ -90,7 +90,8 @@ int main(void) {
     line("ferrum.no_baseline_frame()"); expect("0\r\n");
     kmbox_update_physical_buttons(0); kmbox_accumulate_mouse(1, 0, 0, 0);  // first device input
     kmbox_get_mouse_report_16(&(uint8_t){0}, &(int16_t){0}, &(int16_t){0}, &(int8_t){0}, &(int8_t){0});
-    line("km.move(5, 6)"); assert(moved_x == 5 && moved_y == 6 && !last_rendered);
+    line("ferrum.mouse_rendering()"); expect("1\r\n");                  // spec default
+    line("km.move(5, 6)"); assert(moved_x == 5 && moved_y == 6 && last_rendered);
     line("km.wheel(300)"); assert(wheeled == 127);
     line("km.wheel(-300)"); assert(wheeled == -1);
 
@@ -104,8 +105,9 @@ int main(void) {
     line("ferrum.move_multiplier()"); expect("0.5\r\n");
     line("km.move(3, 0)"); line("km.move(3, 0)"); assert(moved_x == 3);
     line("ferrum.move_multiplier(1)");
-    line("ferrum.mouse_rendering(1)"); line("km.move(1, 0)"); assert(last_rendered);
-    line("ferrum.mouse_rendering(0)");
+    line("ferrum.mouse_rendering(0)"); line("km.move(1, 0)"); assert(!last_rendered);
+    line("ferrum.mouse_rendering()"); expect("0\r\n");
+    line("ferrum.mouse_rendering(1)");
 
     // Buttons: forced press, timed release, physical getter.
     line("km.left(1)"); tick(1); assert(kmbox_get_current_buttons() & 1);

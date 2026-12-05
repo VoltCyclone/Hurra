@@ -240,6 +240,25 @@ Fully compatible with **KMBox B+**, **Ferrum**, and **Macku** protocols:
 | Smooth injection (velocity matching)        | Supported |
 | Movement humanization (Bezier easing)       | Supported |
 
+### Ferrum KM API (bridge)
+
+The bridge's USB serial port speaks the Ferrum KM API by default (metro: the
+API mode button cycles KMBox → MAKCU → Ferrum; feather: Ferrum only).
+
+- Echo is **off** by default, as with the Legacy API: results only, no echo and
+  no prompt. `km.echo(1)` turns on the echo (`<line>\r\n`) and the `>>> `
+  prompt. Reopening the port turns it off again.
+- Empty and JUNK lines produce no output. Unknown commands and bad arguments
+  are echoed and do nothing. With `;`, only the last result is printed.
+- Board 1 holds the input state, so it runs every command on the shared
+  ferrum-parser (`lib/kmbox-commands/ferrum_engine.c`); the bridge owns the
+  echo and prompt and keeps replies in order (`bridge/ferrum_session.c`).
+- Not available on this hardware, so these take the spec's not-available path:
+  controller commands (no controller can be designated; `km.has_controller()`
+  is 0), `ferrum.serial_*` (no response), and the Mouse Proxy API
+  (`mouse_proxy.fetch()` returns `[  ]`). API tweaks are kept in RAM only
+  (`ferrum.settings_locked()` is 0).
+
 ---
 
 ## Movement Humanization
@@ -449,7 +468,7 @@ RaspberryKMBox/
 │   ├── latency_tracker.*     # Performance monitoring
 │   ├── core1_translator.*    # CV processing
 │   ├── bridge_client.py      # Python control client
-│   └── ferrum_translator.c   # Ferrum protocol support
+│   └── ferrum_session.c      # Ferrum KM API session (echo, prompt, results)
 ├── tools/                    # Development utilities
 │   ├── generate_lut.py       # Generate humanization tables
 │   ├── kmbox_stress_test.py  # Stress testing

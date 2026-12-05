@@ -80,7 +80,7 @@ endif()
 set(BRIDGE_SOURCES
     hw_uart.c
     latency_tracker.c
-    ferrum_translator.c
+    ferrum_session.c
     neopixel_dma.c
 )
 
