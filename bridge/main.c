@@ -1507,6 +1507,9 @@ int main(void) {
     ws2812_put_rgb(LED_COLOR_BOOTING);
     set_status(STATUS_BOOTING);
     
+    // Ferrum session (PC side)
+    ferrum_session_init(&ferrum_io);
+
     // TinyUSB initialization - MUST happen early for CDC to enumerate
     tusb_init();
     
