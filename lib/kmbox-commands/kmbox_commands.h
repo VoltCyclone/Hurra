@@ -202,6 +202,7 @@ uint8_t kmbox_get_physical_buttons(void);
 // Force a button. A release forces the button up for 125-175 ms before it
 // returns to the physical state, unless timed_release is false.
 void kmbox_set_button(kmbox_button_t button, bool pressed, bool timed_release, uint32_t now_ms);
+uint8_t kmbox_get_injected_buttons(void);
 void kmbox_set_button_lock(kmbox_button_t button, bool locked);
 bool kmbox_get_button_lock(kmbox_button_t button);
 // Sum of mouse input over the last duration_ms (max 1000): physical only, or

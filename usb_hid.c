@@ -4,6 +4,7 @@
 
 #include "usb_hid.h"
 #include "lib/kmbox-commands/ferrum_engine.h"
+#include "lib/kmbox-commands/makcu_engine.h"
 #include "hardware/structs/usb.h"
 #include "defines.h"
 #include "led_control.h"
@@ -1819,6 +1820,7 @@ static bool __not_in_flash_func(process_mouse_report_internal)(const hid_mouse_r
 // the device's 11-bit SOF counter, extended to count upward without wrapping.
 static void ferrum_output_note(uint8_t buttons, int32_t x, int32_t y, int32_t wheel)
 {
+    makcu_engine_output_frame(x, y);   // km.getpos: reports the PC accepted
     if (!ferrum_engine_active()) return;
     static uint32_t frame;
     static uint16_t last_sof;

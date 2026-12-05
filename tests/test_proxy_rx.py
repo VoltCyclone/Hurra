@@ -35,6 +35,7 @@ prefix = r'''
 #define HOST_LINE_MAX 64  // same bound as before; the logic under test is size-independent
 static uint8_t g_host_dialect = HOST_DIALECT_KMBOX;
 static void ferrum_engine_line(const char *line, size_t len, uint32_t now_ms) {(void)line; (void)len; (void)now_ms; assert(0);}
+static void makcu_engine_line(const char *line, size_t len, uint32_t now_ms) {(void)line; (void)len; (void)now_ms; assert(0);}
 #define KMBOX_UART 0
 #define BRIDGE_SYNC_BYTE 0xBD
 static uint8_t uart_rx_buffer[UART_RX_BUFFER_SIZE] __attribute__((aligned(UART_RX_BUFFER_SIZE)));
