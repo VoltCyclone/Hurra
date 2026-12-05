@@ -59,6 +59,7 @@ static uint32_t to_ms_since_boot(uint64_t t) {return (uint32_t)(t / 1000);}
 static uint32_t time_us_32(void) {return (uint32_t)clock_us;}
 bool hw_uart_tx_ready(void);
 void hw_uart_tx_wait(void);
+bool hw_uart_send(const uint8_t *data, size_t len);
 '''
 clocks = f'''
 static uint32_t task_ms(void) {{ uint32_t now_us = time_us_32(); (void)now_us; return {task_clock}; }}
@@ -84,6 +85,14 @@ int main(void) {
     assert(hw_uart_send(first, sizeof(first)));
     assert(memcmp(output + 7, first, sizeof(first)) == 0);
 
+    // hw_uart_send_wait never drops a packet behind a busy DMA transfer.
+    tx_dma_chan = 1; output_len = 0;
+    assert(hw_uart_send(first, sizeof(first)) && busy);
+    assert(hw_uart_send_wait(second, sizeof(second)));
+    hw_uart_tx_wait();
+    assert(output_len == 5 && memcmp(output, "\1\2\3\4\5", 5) == 0);
+    assert(!hw_uart_send_wait(NULL, 1));
+
     // Cross the 32-bit microsecond rollover without premature click expiry.
     clock_us = (uint64_t)UINT32_MAX - 20000;
     uint32_t start = click_ms();
@@ -103,7 +112,7 @@ with tempfile.TemporaryDirectory() as temp:
     source = Path(temp) / 'test.c'
     binary = Path(temp) / 'test'
     source.write_text(prefix + clocks + '\n'.join(function(uart, f) for f in
-        ['hw_uart_send', 'hw_uart_putc', 'hw_uart_puts', 'hw_uart_tx_ready', 'hw_uart_tx_wait']) + test)
+        ['hw_uart_send', 'hw_uart_send_wait', 'hw_uart_putc', 'hw_uart_puts', 'hw_uart_tx_ready', 'hw_uart_tx_wait']) + test)
     subprocess.run(['cc', '-std=c11', '-fsanitize=address,undefined', str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
     print('UART DMA ordering, baud arithmetic, and timer rollover: passed')

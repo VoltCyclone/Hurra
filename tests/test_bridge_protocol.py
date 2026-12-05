@@ -142,6 +142,22 @@ int main(void) {
     feed(info, 4); loss_pending = true; feed("", 0); feed(info, sizeof(info));
     assert(kmbox_humanization_valid && kmbox_humanization_mode == 2 && kmbox_max_per_frame == 16);
     assert(kmbox_temperature_c == 25.0f);
+
+    // '(' (FAST_CMD_XBOX_STATUS) starting a text reply stays text, even when
+    // split across reads, and does not swallow the following bytes.
+    feed("(12", 3); feed(", -3)\r\n", 7);
+    assert(strcmp(last_status, "(12, -3)") == 0);
+    feed(">>> (4, 5)\r\n", 12);
+    assert(strcmp(last_status, ">>> (4, 5)") == 0);
+    // A real status packet (second byte FAST_XBOX_STATUS_CONSOLE_MODE) is binary;
+    // stick bytes are the high bytes of LX / LY.
+    const uint8_t xbox[] = {FAST_CMD_XBOX_STATUS, FAST_XBOX_STATUS_CONSOLE_MODE, 1,
+                            0x34, 0x12, 0x80, 0x7F, 0xA5};
+    feed(xbox, 1); feed(xbox + 1, sizeof(xbox) - 1);
+    assert(kmbox_console_mode && kmbox_console_auth_complete && kmbox_gamepad_buttons == 0x1234);
+    assert(kmbox_gamepad_sticks[0] == -32768 && kmbox_gamepad_sticks[1] == 0x7F00);
+    feed("OK\r\n", 4);
+    assert(strcmp(last_status, "OK") == 0);
 }
 '''
     source.write_text(prefix + metro_state + function('bridge/main.c', 'uart_rx_task') + metro_test)

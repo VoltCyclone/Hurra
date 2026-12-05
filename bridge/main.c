@@ -350,8 +350,10 @@ static void button_task(void) {
 // Send packet via Hardware UART (DMA accelerated)
 // Note: Don't increment uart_tx_bytes_total here - hw_uart_send() tracks via total_tx_bytes
 // and we sync in tft_submit_stats_task() via hw_uart_get_stats()
+// Waits for any in-flight DMA so commands are never dropped silently; only the
+// move coalescer uses the non-blocking hw_uart_send() because it retries.
 static inline bool send_uart_packet(const uint8_t* data, size_t len) {
-    return hw_uart_send(data, len);
+    return hw_uart_send_wait(data, len);
 }
 
 // ============================================================================
@@ -500,6 +502,22 @@ static void uart_rx_task(void) {
             in_binary_packet = false;
             binary_idx = 0;
         }
+
+        // FAST_CMD_XBOX_STATUS is '(' — KMBox text replies such as catch_xy's
+        // "(x, y)" start with it too. A real status packet always carries
+        // FAST_XBOX_STATUS_CONSOLE_MODE next; text carries a printable byte.
+        // On mismatch, hand '(' back to the text buffer and process c normally.
+        if (in_binary_packet && binary_idx == 1 &&
+            binary_packet[0] == FAST_CMD_XBOX_STATUS &&
+            c != FAST_XBOX_STATUS_CONSOLE_MODE) {
+            in_binary_packet = false;
+            binary_idx = 0;
+            if (status_buffer_idx < STATUS_BUFFER_SIZE - 1) {
+                status_buffer[status_buffer_idx++] = '(';
+            } else {
+                status_buffer_idx = 0;
+            }
+        }
         
         // Check for start of binary response packet (0xFF, 0xFE, 0x0D, or 0x0E from KMBox)
         if (!in_binary_packet && (c == FAST_CMD_RESPONSE || c == FAST_CMD_PING ||
@@ -573,12 +591,14 @@ static void uart_rx_task(void) {
                         kmbox_state = KMBOX_CONNECTED;
                     }
                 } else if (binary_packet[0] == 0x28) {
-                    // Xbox console status: [0x28][mode][auth][btns_lo][btns_hi][stk_lx_lo][stk_lx_hi][trigs]
+                    // Xbox console status (kmbox_send_xbox_status_to_bridge):
+                    // [0x28][mode][auth][btns_lo][btns_hi][stk_lx_hi][stk_ly_hi][trigs]
                     kmbox_console_mode = (binary_packet[1] != 0);
                     kmbox_console_auth_complete = (binary_packet[2] != 0);
                     kmbox_gamepad_buttons = (uint16_t)(binary_packet[3] | (binary_packet[4] << 8));
-                    kmbox_gamepad_sticks[0] = (int16_t)(binary_packet[5] | (binary_packet[6] << 8));
-                    // Remaining stick/trigger data comes from extended packets
+                    // Only the stick high bytes are sent; restore them to int16 scale.
+                    kmbox_gamepad_sticks[0] = (int16_t)((uint16_t)binary_packet[5] << 8);
+                    kmbox_gamepad_sticks[1] = (int16_t)((uint16_t)binary_packet[6] << 8);
                 }
                 in_binary_packet = false;
                 binary_idx = 0;
@@ -799,7 +819,7 @@ static void coalesce_move(int16_t x, int16_t y) {
             uint8_t pkt[FAST_CMD_PACKET_SIZE];
             fast_build_smooth_move(pkt, (int16_t)move_accum_x, (int16_t)move_accum_y,
                                    INJECT_MODE_SMOOTH);
-            if (send_uart_packet(pkt, FAST_CMD_PACKET_SIZE)) {
+            if (hw_uart_send(pkt, FAST_CMD_PACKET_SIZE)) {
                 tft_mouse_activity_count++;
                 injection_count++;
                 move_accum_x = 0;
@@ -827,7 +847,7 @@ static void coalesce_flush_task(void) {
     uint8_t pkt[FAST_CMD_PACKET_SIZE];
     fast_build_smooth_move(pkt, (int16_t)move_accum_x, (int16_t)move_accum_y,
                            INJECT_MODE_SMOOTH);
-    if (!send_uart_packet(pkt, FAST_CMD_PACKET_SIZE)) {
+    if (!hw_uart_send(pkt, FAST_CMD_PACKET_SIZE)) {
         // DMA busy — don't reset accumulators, retry next iteration.
         // Update timestamp so we don't busy-spin; retry after 1ms.
         last_move_flush_us = now - COALESCE_INTERVAL_US + 1000;

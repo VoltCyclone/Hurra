@@ -29,7 +29,6 @@
 #define FAST_CMD_SMOOTH_MOVE    0x07    // Smooth injection queue (humanized)
 #define FAST_CMD_SMOOTH_CONFIG  0x08    // Configure smooth injection
 #define FAST_CMD_SMOOTH_CLEAR   0x09    // Clear smooth injection queue
-#define FAST_CMD_TIMED_MOVE     0x0A    // Movement with timestamp for sync
 #define FAST_CMD_MULTI_MOVE     0x0B    // Multiple movements in one packet
 #define FAST_CMD_KEY_COMBO      0x0C    // Keyboard key combination
 #define FAST_CMD_KEY_PRESS      0x0C    // Single key press (alias for KEY_COMBO)
@@ -37,12 +36,18 @@
 #define FAST_CMD_INFO_EXT       0x0E    // Request extended stats
 #define FAST_CMD_SET_HUMAN      0x10    // [cmd][mode][pad*6], mode 0..2
 #define FAST_CMD_INFO_REQUEST   0x11    // Text-safe request; response remains FAST_CMD_INFO
+#define FAST_CMD_TIMED_MOVE     0x12    // Movement with timestamp for sync (was 0x0A,
+                                        // which KMBox parses as '\n' and never dispatched)
+// 0x0A ('\n') and 0x0D ('\r') share the UART with text lines, so KMBox can't
+// treat them as opcodes. 0x28 ('(') is safe Bridge->KMBox; KMBox->Bridge it
+// is told apart from text by the second byte (FAST_XBOX_STATUS_CONSOLE_MODE).
 #define FAST_CMD_CYCLE_HUMAN    0x0F    // Cycle humanization mode
 #define FAST_CMD_XBOX_INPUT     0x20    // Xbox gamepad: buttons + triggers
 #define FAST_CMD_XBOX_STICK_L   0x22    // Xbox left stick X/Y
 #define FAST_CMD_XBOX_STICK_R   0x23    // Xbox right stick X/Y
 #define FAST_CMD_XBOX_RELEASE   0x27    // Xbox clear all injection overrides
 #define FAST_CMD_XBOX_STATUS    0x28    // Xbox console mode status report
+#define FAST_XBOX_STATUS_CONSOLE_MODE 0x01  // XBOX_STATUS byte 1; text after '(' is printable
 #define FAST_CMD_SYNC           0xFC    // Clock synchronization
 #define FAST_CMD_RESPONSE       0xFD    // Generic response
 #define FAST_CMD_PING           0xFE    // Keepalive ping

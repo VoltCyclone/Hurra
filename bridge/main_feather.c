@@ -68,7 +68,7 @@ static uint8_t cmd_buffer_idx = 0;
 // ============================================================================
 
 static inline bool send_fast_packet(const uint8_t *data, size_t len) {
-    return hw_uart_send(data, len);
+    return hw_uart_send_wait(data, len);  // never drop a command while DMA is busy
 }
 
 // ============================================================================
