@@ -259,6 +259,27 @@ API mode button cycles KMBox → MAKCU → Ferrum; feather: Ferrum only).
   (`mouse_proxy.fetch()` returns `[  ]`). API tweaks are kept in RAM only
   (`ferrum.settings_locked()` is 0).
 
+### MAKCU (bridge, metro MAKCU mode)
+
+- V4 text API: `km.version()` → `km.MAKCU\r\n>>> `; queries reply
+  `<result>\r\n>>> `; mutations are silent with echo off (the default, and
+  again after the port is reopened); errors reply `ERR\r\n>>> `.
+- Covered: `version`, `echo`, `left`/`right`/`middle`/`side1`/`side2`/`ms1`/`ms2`
+  (query 0 none, 1 physical, 2 injected, 3 both), `click`, `move`, `move_now`,
+  `wheel`, `*_mask`, `move_mask`, `wheel_mask`, `lock_*`, `buttons` (stream
+  modes 0–3), `baud` (115200/4000000/0), `getpos`, `screen`, `moveto`,
+  `silent`, `moving`, `autorelease`, `heartbeat`, `api_version` (1).
+- Not covered (reply `ERR`): keyboard (`down`, `up`, `init`, `press`, `string`,
+  `isdown`, `multi*`, `mask`, `remap`, `keys`), `stream`, `device`, and the
+  controller commands.
+- V4 MAK_API frames (`DE AD <len> <cmd> <payload>`) for the mouse opcodes
+  0x10–0x1E, 0x55, 0x60–0x67, 0x6E, 0x6F, 0x70 and the `DE AD 05 00 A5 <baud>`
+  frame; other opcodes reply `DE AD 01 00 <cmd> FF`.
+- Legacy V2 `0x50` binary for older clients: getters return their payload
+  (VERSION, GETPOS, SCREEN, BAUD, ECHO, button state), setters a status byte.
+  A binary frame is only recognized at the start of a line, and `0x50` only
+  with a valid V2 header, so a `P` in text stays text.
+
 ---
 
 ## Movement Humanization
@@ -466,7 +487,7 @@ RaspberryKMBox/
 │   ├── main.c                # Bridge entry point
 │   ├── ili9341.c             # ILI9341 TFT display driver
 │   ├── latency_tracker.*     # Performance monitoring
-│   ├── core1_translator.*    # CV processing
+│   ├── makcu_session.*       # MAKCU text, V4 MAK_API and V2 binary (MAKCU mode)
 │   ├── bridge_client.py      # Python control client
 │   └── ferrum_session.c      # Ferrum KM API session (echo, prompt, results)
 ├── tools/                    # Development utilities
