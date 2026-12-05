@@ -38,6 +38,7 @@ void hid_host_task(void);
 
 // Report processing functions
 void process_kbd_report(hid_keyboard_report_t const *report);
+bool usb_hid_send_composed_keyboard(const uint8_t report[8]);
 void process_mouse_report(hid_mouse_report_t const *report);
 
 // Utility functions

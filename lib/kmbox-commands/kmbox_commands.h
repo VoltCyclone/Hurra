@@ -179,6 +179,35 @@ void kmbox_update_physical_buttons(uint8_t physical_buttons);
 void kmbox_set_injected_buttons(uint8_t buttons);
 
 // Monitor mode control (polling-based button state queries)
+// Physical input filters. Locks and scales only affect physical input; software
+// movement (kmbox_add_mouse_movement) is never locked or scaled.
+typedef enum { KMBOX_AXIS_X = 0, KMBOX_AXIS_Y, KMBOX_AXIS_W, KMBOX_AXIS_COUNT } kmbox_axis_t;
+#define KMBOX_DIR_POS   0x01u   // right / down / scroll up
+#define KMBOX_DIR_NEG   0x02u   // left / up / scroll down
+#define KMBOX_DIR_BOTH  0x03u
+#define KMBOX_SCALE_ONE 1000000u // scales are in millionths
+void kmbox_set_axis_lock_dir(kmbox_axis_t axis, uint8_t dirs);
+uint8_t kmbox_get_axis_lock_dir(kmbox_axis_t axis);
+void kmbox_set_axis_scale(kmbox_axis_t axis, uint8_t dirs, uint32_t millionths);
+uint32_t kmbox_get_axis_scale(kmbox_axis_t axis, bool negative);
+
+// Physical input observer: called from the host input path (either core) with
+// raw physical input, before locks and scales. Keep it short.
+#define KMBOX_PHYS_AXES    0   // a = x, b = y, c = wheel
+#define KMBOX_PHYS_BUTTONS 1   // a = new physical button bitmap
+typedef void (*kmbox_physical_observer_t)(uint8_t kind, int32_t a, int32_t b, int32_t c);
+void kmbox_set_physical_observer(kmbox_physical_observer_t observer);
+uint8_t kmbox_get_physical_buttons(void);
+
+// Force a button. A release forces the button up for 125-175 ms before it
+// returns to the physical state, unless timed_release is false.
+void kmbox_set_button(kmbox_button_t button, bool pressed, bool timed_release, uint32_t now_ms);
+void kmbox_set_button_lock(kmbox_button_t button, bool locked);
+bool kmbox_get_button_lock(kmbox_button_t button);
+// Sum of mouse input over the last duration_ms (max 1000): physical only, or
+// physical and software.
+void kmbox_catch_xy(uint32_t duration_ms, bool include_sw, uint32_t now_ms, int32_t *x, int32_t *y);
+
 void kmbox_set_monitor_enabled(bool enabled);
 bool kmbox_get_monitor_enabled(void);
 

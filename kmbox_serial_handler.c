@@ -16,6 +16,8 @@
 #include "uart_buffers.h"
 #include "dma_uart.h"
 #include "dcp_helpers.h"
+#include "fast_protocol.h"
+#include "lib/kmbox-commands/ferrum_engine.h"
 #include "pico/stdlib.h"
 #include "hardware/uart.h"
 #include "hardware/irq.h"
@@ -314,8 +316,25 @@ static bool uart_send_bytes(const uint8_t *data, size_t len) {
     return uart_enqueue_record(data, len, false);
 }
 
-static bool command_reply_write(const char *data, size_t len) {
-    return uart_send_bytes((const uint8_t *)data, len);
+// Text for the PC goes back to the bridge as FAST_RSP_HOST_TEXT frames, so a
+// raw callback byte (CR, LF, a packet leader) cannot break the bridge's
+// framing. One TX record per frame keeps each frame whole.
+static bool host_text_send(uint8_t kind, const char *data, size_t len) {
+    uint8_t rec[HOST_TEXT_HDR + HOST_TEXT_MAX];
+    do {
+        size_t n = len > HOST_TEXT_MAX ? HOST_TEXT_MAX : len;
+        host_text_header(rec, kind, (uint16_t)n);
+        if (n) memcpy(rec + HOST_TEXT_HDR, data, n);
+        if (!uart_enqueue_record(rec, HOST_TEXT_HDR + n, false)) return false;
+        data += n;
+        len -= n;
+    } while (len > 0);
+    return true;
+}
+
+// Legacy KMBox parser output (replies and its button callback) for the PC.
+static bool legacy_reply_write(const char *data, size_t len) {
+    return host_text_send(HOST_TEXT_ASYNC, data, len);
 }
 
 //--------------------------------------------------------------------+
@@ -448,13 +467,71 @@ extern void process_kbd_report(const hid_keyboard_report_t *report);
 // 256-bit bitmap: O(1) single-load lookup replaces chained range comparisons.
 // Bit N is set if byte value N is a valid fast command start byte.
 // Excludes 0x0A (\n) and 0x0D (\r) to avoid text protocol conflict.
+// PC-facing text dialect, chosen on the bridge (FAST_CMD_HOST_SESSION).
+static volatile uint8_t g_host_dialect = HOST_DIALECT_KMBOX;
+
+// Longest text line from the bridge: a Ferrum line (FERRUM_LINE_MAX) plus slack.
+#define HOST_LINE_MAX (FERRUM_LINE_MAX + 4)
+
+static bool host_text_send(uint8_t kind, const char *data, size_t len);
+
+static bool ferrum_has_device(ferrum_dev_t dev) {
+    switch (dev) {
+    case FERRUM_DEV_MOUSE:    return is_mouse_connected();
+    case FERRUM_DEV_KEYBOARD: return is_keyboard_connected();
+    default:                  return false;   // no controller designation here
+    }
+}
+
+static bool ferrum_device_ids(uint16_t *vid, uint16_t *pid) {
+    uint16_t v = get_attached_vid(), p = get_attached_pid();
+    if (v == 0 && p == 0) return false;
+    *vid = v;
+    *pid = p;
+    return true;
+}
+
+static void ferrum_move(int32_t x, int32_t y, bool rendered) {
+    // Split moves beyond the int16 accumulator step.
+    while (x || y) {
+        int32_t sx = x > 32767 ? 32767 : x < -32768 ? -32768 : x;
+        int32_t sy = y > 32767 ? 32767 : y < -32768 ? -32768 : y;
+        if (rendered) smooth_inject_movement((int16_t)sx, (int16_t)sy, INJECT_MODE_SMOOTH);
+        else kmbox_add_mouse_movement((int16_t)sx, (int16_t)sy);
+        x -= sx;
+        y -= sy;
+    }
+}
+
+static void ferrum_wheel(int8_t amount) {
+    kmbox_add_wheel_movement(amount);
+}
+
+// The newest composed keyboard report, retried until the endpoint takes it.
+static uint8_t g_kb_pending[8];
+static bool g_kb_pending_valid;
+
+static void ferrum_kb_report(const uint8_t report[8]) {
+    memcpy(g_kb_pending, report, 8);
+    g_kb_pending_valid = !usb_hid_send_composed_keyboard(g_kb_pending);
+}
+
+static const ferrum_platform_t g_ferrum_platform = {
+    .send = host_text_send,
+    .has_device = ferrum_has_device,
+    .device_ids = ferrum_device_ids,
+    .move = ferrum_move,
+    .wheel = ferrum_wheel,
+    .kb_report = ferrum_kb_report,
+};
+
 static const uint32_t g_fast_cmd_bitmap[8] = {
     // Bits 0-31:   commands 0x01-0x0F (excluding 0x0A, 0x0D)
     //   0x01 MOUSE_MOVE, 0x02 MOUSE_CLICK, 0x07 SMOOTH_MOVE, 0x08 SMOOTH_CONFIG,
     //   0x09 SMOOTH_CLEAR, 0x0B MULTI_MOVE, 0x0C KEY_COMBO, 0x0E INFO_EXT, 0x0F CYCLE_HUMAN
     (1u << 0x01) | (1u << 0x02) | (1u << 0x07) | (1u << 0x08) |
     (1u << 0x09) | (1u << 0x0B) | (1u << 0x0C) | (1u << 0x0E) | (1u << 0x0F) |
-    (1u << FAST_CMD_SET_HUMAN) | (1u << FAST_CMD_INFO_REQUEST),
+    (1u << FAST_CMD_SET_HUMAN) | (1u << FAST_CMD_INFO_REQUEST) | (1u << FAST_CMD_HOST_SESSION),
     // Bits 32-63:  Xbox commands 0x20-0x28
     (1u << (0x20 - 32)) | (1u << (0x22 - 32)) | (1u << (0x23 - 32)) |
     (1u << (0x27 - 32)) | (1u << (0x28 - 32)),
@@ -612,6 +689,14 @@ static bool __not_in_flash_func(process_fast_command)(const uint8_t *pkt) {
             return true;
         }
         
+        case FAST_CMD_HOST_SESSION:
+            if (pkt[1] <= HOST_DIALECT_MAKCU) {
+                g_host_dialect = pkt[1];
+                ferrum_engine_set_active(pkt[1] == HOST_DIALECT_FERRUM);
+            }
+            if (pkt[2] & HOST_SESSION_RESET) ferrum_engine_session_reset();
+            return true;
+
         case FAST_CMD_SET_HUMAN:
             if (pkt[1] < HUMANIZATION_MODE_COUNT) {
                 smooth_set_humanization_mode((humanization_mode_t)pkt[1]);
@@ -953,7 +1038,7 @@ static bool parse_text_line(char *buf, size_t bufsize, size_t *out_len) {
 
 static uint16_t process_text_commands(uint32_t now_ms, uint16_t budget) {
     uint16_t processed = 0;
-    char line[KMBOX_CMD_BUFFER_SIZE];
+    char line[HOST_LINE_MAX];
     size_t len;
     while (rx_available() > 0 && processed < budget) {
         // Recheck after every line: a binary packet may follow text in the same
@@ -964,7 +1049,12 @@ static uint16_t process_text_commands(uint32_t now_ms, uint16_t budget) {
         processed++;
         if (len > 0) {
             mark_activity(now_ms);
-            if (!handle_text_command(line, len, now_ms)) {
+            if (g_host_dialect == HOST_DIALECT_FERRUM) {
+                // Every Ferrum line gets the engine (KMBOX_* link lines start
+                // with 'K', which no Ferrum command does after normalization).
+                if (strncmp(line, "KMBOX_", 6) != 0 || !handle_text_command(line, len, now_ms))
+                    ferrum_engine_line(line, len, now_ms);
+            } else if (!handle_text_command(line, len, now_ms)) {
                 kmbox_process_serial_line(line, len, "\n", 1, now_ms);
             }
         }
@@ -1033,7 +1123,8 @@ void kmbox_serial_init(void) {
     
     // Initialize kmbox commands library
     kmbox_commands_init();
-    kmbox_set_output_callback(command_reply_write);
+    kmbox_set_output_callback(legacy_reply_write);
+    ferrum_engine_init(&g_ferrum_platform);
     kmbox_update_states(g_last_data_time_ms);
     
     // Set initial LED
@@ -1246,6 +1337,8 @@ void kmbox_serial_task(void) {
     rx_handle_loss();
     // Update button states
     kmbox_update_states(now_ms);
+    ferrum_engine_task(now_ms);
+    if (g_kb_pending_valid) g_kb_pending_valid = !usb_hid_send_composed_keyboard(g_kb_pending);
     tx_service();
 }
 
