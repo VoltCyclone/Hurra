@@ -13,6 +13,7 @@ TEST = r'''
 #include <setjmp.h>
 #include "core1_translator.c"
 #include "input_classifier.h"
+#include "fast_commands.h"
 
 static jmp_buf idle_exit;
 static unsigned idle_calls;
@@ -65,6 +66,20 @@ int main(void) {
     for (unsigned i = 0; i < sizeof(bad)/sizeof(bad[0]); i++)
         assert(!ferrum_translate_line(bad[i], strlen(bad[i]), &out));
     assert(ferrum_translate_line("km.move(-32768,32767)", 21, &out));
+    // Sticky buttons map Ferrum side1/side2 onto HID back/forward.
+    assert(ferrum_translate_line("km.side1(1)", 11, &out) && out.buffer[5] == FAST_BTN_BACK);
+    assert(ferrum_translate_line("km.left(1)", 10, &out) && out.buffer[5] == (FAST_BTN_BACK | FAST_BTN_LEFT));
+    assert(ferrum_translate_line("km.side1(0)", 11, &out) && out.buffer[5] == FAST_BTN_LEFT);
+    assert(ferrum_translate_line("km.left(0)", 10, &out) && out.buffer[5] == 0 && out.needs_response);
+    assert(ferrum_translate_line("km.wheel(-3)", 12, &out) && (int8_t)out.buffer[6] == -3);
+    // Exact names (no prefix match); queries, invalid states and commands the
+    // bridge does not accelerate fall through to the KMBox text parser.
+    const char *forward[] = {
+        "km.leftx(1)", "km.left()", "km.left(2)", "km.down(4)", "km.catch_xy(10)",
+        "km.lock_mx(1)", "km.version()", "km.move(1 2)", "km.move(1,,2)", "km.nope(1)"
+    };
+    for (unsigned i = 0; i < sizeof(forward)/sizeof(forward[0]); i++)
+        assert(!ferrum_translate_line(forward[i], strlen(forward[i]), &out));
     input_classifier_reset();
     input_classifier_record_move(INT16_MIN, 0);
     assert(ic_total_magnitude == 32768);
@@ -126,10 +141,12 @@ static inline void __dsb(void) {}
     (temp / 'pico/sync.h').write_text('')
     (temp / 'pico/multicore.h').write_text('static inline void multicore_launch_core1(void (*f)(void)) {(void)f;}')
     (temp / 'test.c').write_text(TEST)
-    includes = [temp, ROOT / 'bridge', ROOT / 'lib/fast-protocol/include', ROOT / 'lib/hid-defs/include']
+    includes = [temp, ROOT / 'bridge', ROOT / 'lib/fast-protocol/include', ROOT / 'lib/hid-defs/include',
+                ROOT / 'lib/ferrum-parser']
     subprocess.run(['cc', '-std=c11', '-pthread', '-fsanitize=address,undefined',
                     *[f'-I{p}' for p in includes], str(temp / 'test.c'),
                     str(ROOT / 'bridge/ferrum_translator.c'),
+                    str(ROOT / 'lib/ferrum-parser/ferrum_parse.c'),
                     str(ROOT / 'bridge/makcu_translator.c'), '-o', str(temp / 'test')], check=True)
     subprocess.run([str(temp / 'test')], check=True)
     print('bridge parsers and queue bounds: passed')

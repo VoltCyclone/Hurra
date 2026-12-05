@@ -437,6 +437,7 @@ RaspberryKMBox/
 ├── defines.h, config.h       # Configuration and pin definitions
 ├── lib/
 │   ├── Pico-PIO-USB/         # PIO USB library (submodule)
+│   ├── ferrum-parser/        # Shared Ferrum km.* parser (submodule)
 │   ├── kmbox-commands/       # KMBox command parser
 │   ├── fast-protocol/        # Binary protocol definitions
 │   ├── wire-protocol/        # Wire format utilities

@@ -137,6 +137,10 @@ add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../lib/wire-protocol wire-protocol)
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../lib/peri-clock peri-clock)
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../lib/dma-uart dma-uart)
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../lib/led-utils led-utils)
+# Shared Ferrum ASCII parser (git submodule, same code as the Hurra firmware)
+add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../lib/ferrum-parser ferrum-parser)
+# Text parsing is off the hot path; -O3 would grow it ~3x (6 KB vs 2 KB).
+target_compile_options(ferrum_parser PRIVATE -Os)
 
 # ============================================================================
 # Libraries
@@ -156,6 +160,7 @@ set(BRIDGE_LIBS
     wire_protocol
     dma_uart
     led_utils
+    ferrum_parser
 )
 
 # TFT needs SPI, I2C, PWM, multicore
