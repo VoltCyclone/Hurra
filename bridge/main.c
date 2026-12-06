@@ -35,11 +35,14 @@
 #include "latency_tracker.h"
 #include "tft_display.h"
 #include "makcu_protocol.h"
-#include "makcu_translator.h"
-#include "ferrum_protocol.h"
-#include "ferrum_translator.h"
+#if ENABLE_MAKCU_PROTOCOL
+#include "makcu_session.h"
+#endif
+#include "ferrum_session.h"
+#include "ferrum_parse.h"
+#include "host_link.h"
+#include "pico/stdio_usb.h"
 #include "fast_commands.h"
-#include "core1_translator.h"
 #include "../lib/kmbox-commands/kmbox_commands.h"
 
 // Hardware UART is now used instead of PIO UART
@@ -48,7 +51,13 @@
 // API Mode State (KMBox native, Makcu, or Ferrum)
 // Note: api_mode_t is defined in makcu_protocol.h
 
-static api_mode_t current_api_mode = API_MODE_KMBOX;
+// Ferrum is the default: the feather speaks only Ferrum, and it is the dialect
+// the documented clients use. KMBox mode selects Board 1's KMBox B Legacy parser.
+static api_mode_t current_api_mode = API_MODE_FERRUM;
+static void api_mode_changed(void);
+static api_mode_t next_api_mode(api_mode_t mode);
+static void pc_write(const void *data, size_t len);
+static void send_host_session(bool reset);
 
 // Button handling - mode toggle on short press
 static uint32_t last_button_check = 0;
@@ -62,9 +71,6 @@ volatile bool humanization_cycle_requested = false;
 // API mode cycle request flag (set by touch handler in tft_display.c)
 volatile bool api_cycle_requested = false;
 
-// Ferrum line buffer (file scope for mode change reset)
-static char ferrum_line[256];
-static uint8_t ferrum_idx = 0;
 
 // ============================================================================
 // Movement Coalescer — accumulates rapid moves, flushes at controlled rate
@@ -334,10 +340,8 @@ static void button_task(void) {
         
         if (held_ms < BUTTON_LONG_PRESS_MS) {
             // Short press: cycle API mode (KMBox → Makcu → Ferrum → KMBox)
-            current_api_mode = (api_mode_t)((current_api_mode + 1) % 3);
-            // Reset ferrum line buffer on mode change
-            ferrum_idx = 0;
-            ferrum_line[0] = '\0';
+            current_api_mode = next_api_mode(current_api_mode);
+            api_mode_changed();
         } else {
             // Long press: cycle humanization mode on KMBox
             uint8_t cycle_pkt[8] = {0x0F, 0, 0, 0, 0, 0, 0, 0};
@@ -460,13 +464,8 @@ static void process_status_message(const char* msg, size_t len) {
         return;
     }
     
-    // Forward ALL other status messages to CDC
-    if (tud_cdc_connected()) {
-        tud_cdc_write_str("[KMBox] ");
-        tud_cdc_write(msg, len);
-        tud_cdc_write_str("\r\n");
-        tud_cdc_write_flush();
-    }
+    // Other Board 1 status text is link chatter. Text meant for the PC
+    // arrives in FAST_RSP_HOST_TEXT frames (host_link.h) instead.
 }
 
 static void uart_rx_task(void) {
@@ -482,15 +481,36 @@ static void uart_rx_task(void) {
     // Batch read up to 64 bytes at once from DMA ring buffer (single memcpy)
     uint8_t rx_batch[64];
     size_t batch_count = hw_uart_read(rx_batch, sizeof(rx_batch));
+    static host_link_rx_t host_frame;
     if (hw_uart_rx_take_loss()) {
         in_binary_packet = false;
         binary_idx = 0;
         status_buffer_idx = 0;
+        host_link_rx_reset(&host_frame);
     }
     if (batch_count == 0) return;
     
     for (size_t batch_i = 0; batch_i < batch_count; batch_i++) {
         uint8_t c = rx_batch[batch_i];
+
+        // PC text frames from Board 1 come first: their payload is binary.
+        int f = host_link_rx(&host_frame, c);
+        if (f != HOST_LINK_NONE) {
+            kmbox_last_rx_time = now;
+            if (f == HOST_LINK_FRAME) {
+                if (host_frame.kind == HOST_TEXT_RESULT) {
+                    if (current_api_mode == API_MODE_FERRUM)
+                        ferrum_session_result(host_frame.buf, host_frame.len);
+#if ENABLE_MAKCU_PROTOCOL
+                    else if (current_api_mode == API_MODE_MAKCU)
+                        makcu_session_result(host_frame.buf, host_frame.len);
+#endif
+                } else {
+                    pc_write(host_frame.buf, host_frame.len);
+                }
+            }
+            continue;
+        }
         
         // Update last RX time once per batch (moved outside loop)
         kmbox_last_rx_time = now;
@@ -528,12 +548,7 @@ static void uart_rx_task(void) {
                     // Ping/response packet
                     kmbox_response_count++;
                     
-                    // Forward response packet to PC over CDC
-                    if (tud_cdc_connected()) {
-                        tud_cdc_write(binary_packet, 8);
-                        tud_cdc_write_flush();
-                    }
-                    
+                    // A reply to the bridge's own ping: not for the PC.
                     if (kmbox_state != KMBOX_CONNECTED) {
                         kmbox_state = KMBOX_CONNECTED;
                     }
@@ -644,12 +659,6 @@ static void send_uart_echo_test(void) {
     hw_uart_puts(test_msg);
     // Don't add to uart_tx_bytes_total - hw_uart tracks internally
     
-    if (tud_cdc_connected()) {
-        char dbg[64];
-        snprintf(dbg, sizeof(dbg), "[ECHO_TEST] Sent: %s", test_msg);
-        tud_cdc_write_str(dbg);
-        tud_cdc_write_flush();
-    }
 }
 
 static void send_kmbox_handshake(void) {
@@ -691,6 +700,8 @@ static void kmbox_connection_task(void) {
             ping_sent_time = now;
             ping_pending = true;
             send_kmbox_ping();
+            // Restate the dialect: Board 1 may have rebooted since the last one.
+            send_host_session(false);
         }
         
         // Request device info periodically (for TFT display)
@@ -768,16 +779,8 @@ static void uart_debug_task(void) {
     
     if (now - last_debug_time >= 10000) {  // Every 10 seconds
         last_debug_time = now;
-        if (tud_cdc_connected()) {
-            const char* state_str = (kmbox_state == KMBOX_CONNECTED) ? "CONNECTED" : "DISCONNECTED";
-            
-            char debug_msg[128];
-            snprintf(debug_msg, sizeof(debug_msg), 
-                     "[Bridge] %s | TX:%lu RX:%lu\r\n", 
-                     state_str, uart_tx_bytes_total, uart_rx_bytes_total);
-            tud_cdc_write_str(debug_msg);
-            tud_cdc_write_flush();
-        }
+        // Status goes to the TFT and the stats command, never unprompted to
+        // the PC's protocol port.
     }
 }
 
@@ -867,14 +870,6 @@ static void send_transform_command(int16_t scale_x, int16_t scale_y, bool enable
     
     send_uart_packet((const uint8_t*)cmd, len);
     // Don't add to uart_tx_bytes_total - hw_uart tracks internally
-    
-    if (tud_cdc_connected()) {
-        char dbg[64];
-        snprintf(dbg, sizeof(dbg), "[UART>transform %d,%d,%d]\r\n", 
-                 scale_x, scale_y, enabled ? 1 : 0);
-        tud_cdc_write_str(dbg);
-        tud_cdc_write_flush();
-    }
 }
 
 // Legacy binary send (keep for now)
@@ -904,19 +899,6 @@ static inline bool is_fast_cmd_byte(uint8_t b) {
 static char cmd_buffer[128];
 static uint8_t cmd_buffer_idx = 0;
 
-// Makcu frame reception state
-static uint8_t makcu_frame_buffer[260];  // Header + max payload
-static uint16_t makcu_frame_idx = 0;
-static uint16_t makcu_frame_expected = 0;
-typedef enum {
-    MAKCU_STATE_IDLE,
-    MAKCU_STATE_HEADER,
-    MAKCU_STATE_PAYLOAD
-} makcu_state_t;
-static makcu_state_t makcu_state = MAKCU_STATE_IDLE;
-
-// Ferrum line buffer (moved from file scope for better organization)
-// Note: ferrum_line and ferrum_idx already defined at file scope above
 
 // Handle text commands from PC
 static void handle_text_command(const char* cmd) {
@@ -1037,11 +1019,9 @@ static void process_cdc_byte(uint8_t b) {
     }
 }
 
-static void cdc_task(void) {
-    static uint8_t response_buffer[256];  // Batch responses
-    static uint16_t response_idx = 0;
-    static uint32_t last_flush_time = 0;
-    
+// KMBox mode: native KMBox text, km.* lines forwarded raw to Board 1's
+// KMBox B Legacy parser, whose replies come back as text frames.
+static void cdc_task_legacy(void) {
     if (!tud_cdc_connected() || !tud_cdc_available()) {
         return;
     }
@@ -1054,161 +1034,8 @@ static void cdc_task(void) {
         return;
     }
     
-    // Fast-path: Check first byte for protocol hint (better branch prediction)
-    uint8_t first_byte = buf[0];
-    bool likely_makcu = (first_byte == MAKCU_FRAME_START);  // 0x50
-    bool likely_frame = (first_byte == FRAME_MAGIC_0);      // 'F'
-    
     for (uint32_t i = 0; i < count; i++) {
         uint8_t b = buf[i];
-        
-        // Check for Makcu frame start (0x50)
-        if (makcu_state == MAKCU_STATE_IDLE && b == MAKCU_FRAME_START) {
-            makcu_state = MAKCU_STATE_HEADER;
-            makcu_frame_idx = 0;
-            makcu_frame_buffer[makcu_frame_idx++] = b;
-            continue;
-        }
-        
-        // Handle Makcu frame reception
-        if (makcu_state != MAKCU_STATE_IDLE) {
-            makcu_frame_buffer[makcu_frame_idx++] = b;
-            
-            // Check if we have the complete header (4 bytes)
-            if (makcu_state == MAKCU_STATE_HEADER && makcu_frame_idx >= 4) {
-                makcu_frame_header_t* hdr = (makcu_frame_header_t*)makcu_frame_buffer;
-                makcu_frame_expected = sizeof(makcu_frame_header_t) + hdr->len;
-                
-                // Validate payload length
-                if (hdr->len > 256) {
-                    // Invalid frame, reset
-                    makcu_state = MAKCU_STATE_IDLE;
-                    makcu_frame_idx = 0;
-                    continue;
-                }
-                
-                if (hdr->len > 0) {
-                    makcu_state = MAKCU_STATE_PAYLOAD;
-                } else {
-                    // No payload, process immediately
-                    makcu_state = MAKCU_STATE_IDLE;
-                    
-                    // Translate and forward
-                    translated_cmd_t translated;
-                    if (makcu_translate_command(hdr->cmd, NULL, 0, &translated) == TRANSLATE_OK) {
-                        if (translated.length > 0) {
-                            send_uart_packet(translated.buffer, translated.length);
-                        }
-                    }
-                    
-                    // Send response if needed (buffered)
-                    if (makcu_cmd_needs_response(hdr->cmd)) {
-                        uint8_t response[8];
-                        uint16_t resp_len = makcu_build_response(hdr->cmd, MAKCU_STATUS_OK, NULL, 0, response);
-                        if (tud_cdc_connected() && (response_idx + resp_len < sizeof(response_buffer))) {
-                            memcpy(&response_buffer[response_idx], response, resp_len);
-                            response_idx += resp_len;
-                        }
-                    }
-                    makcu_frame_idx = 0;
-                }
-            }
-            
-            // Check if we have the complete frame
-            if (makcu_state == MAKCU_STATE_PAYLOAD && makcu_frame_idx >= makcu_frame_expected) {
-                makcu_frame_header_t* hdr = (makcu_frame_header_t*)makcu_frame_buffer;
-                uint8_t* payload = makcu_frame_buffer + sizeof(makcu_frame_header_t);
-                
-                // Translate and forward
-                translated_cmd_t translated;
-                if (makcu_translate_command(hdr->cmd, payload, hdr->len, &translated) == TRANSLATE_OK) {
-                    if (translated.length > 0) {
-                        send_uart_packet(translated.buffer, translated.length);
-                    }
-                }
-                
-                // Send response if needed (buffered)
-                if (makcu_cmd_needs_response(hdr->cmd)) {
-                    uint8_t response[8];
-                    uint16_t resp_len = makcu_build_response(hdr->cmd, MAKCU_STATUS_OK, NULL, 0, response);
-                    if (tud_cdc_connected() && (response_idx + resp_len < sizeof(response_buffer))) {
-                        memcpy(&response_buffer[response_idx], response, resp_len);
-                        response_idx += resp_len;
-                    }
-                }
-                
-                makcu_state = MAKCU_STATE_IDLE;
-                makcu_frame_idx = 0;
-            }
-            continue;
-        }
-        
-        // Handle Ferrum text commands (km.* format)
-        // Check if this is part of a km. command
-        if (ferrum_idx == 0 && b == 'k') {
-            ferrum_line[ferrum_idx++] = b;
-            continue;
-        }
-        if (ferrum_idx == 1 && b == 'm') {
-            ferrum_line[ferrum_idx++] = b;
-            continue;
-        }
-        if (ferrum_idx == 2 && b == '.') {
-            ferrum_line[ferrum_idx++] = b;
-            continue;
-        }
-        
-        // If we've started a km. command, continue collecting
-        if (ferrum_idx > 0) {
-            if (b == '\r' || b == '\n') {
-                // End of Ferrum command
-                ferrum_line[ferrum_idx] = '\0';
-                
-                ferrum_translated_t translated;
-                if (ferrum_translate_line(ferrum_line, ferrum_idx, &translated)) {
-                    if (translated.length > 0) {
-                        // Intercept move packets (0x01 with non-zero x/y) → coalescer
-                        if (translated.buffer[0] == FAST_CMD_MOUSE_MOVE) {
-                            int16_t mx = (int16_t)(translated.buffer[1] | (translated.buffer[2] << 8));
-                            int16_t my = (int16_t)(translated.buffer[3] | (translated.buffer[4] << 8));
-                            if (mx != 0 || my != 0) {
-                                coalesce_move(mx, my);
-                            } else {
-                                // Button-only or wheel-only: send immediately
-                                send_uart_packet(translated.buffer, translated.length);
-                            }
-                        } else {
-                            send_uart_packet(translated.buffer, translated.length);
-                        }
-                    }
-                    // Send Ferrum response (buffered)
-                    if (translated.needs_response && tud_cdc_connected()) {
-                        const char* resp = FERRUM_RESPONSE;
-                        size_t resp_len = strlen(resp);
-                        if (response_idx + resp_len < sizeof(response_buffer)) {
-                            memcpy(&response_buffer[response_idx], resp, resp_len);
-                            response_idx += resp_len;
-                        }
-                    }
-                } else {
-                    // Invalid Ferrum command, treat as regular text
-                    ferrum_line[ferrum_idx] = '\0';
-                    handle_text_command(ferrum_line);
-                }
-                
-                ferrum_idx = 0;
-                continue;
-            }
-            
-            // Continue collecting Ferrum command
-            if (ferrum_idx < sizeof(ferrum_line) - 1) {
-                ferrum_line[ferrum_idx++] = b;
-            } else {
-                // Buffer overflow, reset
-                ferrum_idx = 0;
-            }
-            continue;
-        }
         
         // Regular text command handling (for native KMBox commands)
         // Text commands (printable ASCII)
@@ -1229,20 +1056,129 @@ static void cdc_task(void) {
             continue;
         }
     }
-    
-    // Flush buffered responses if:
-    // 1. Buffer has data AND (buffer is >75% full OR 5ms has passed since last flush)
-    uint32_t now = time_us_32();
-    bool should_flush = (response_idx > 0) && 
-                       ((response_idx >= sizeof(response_buffer) * 3 / 4) || 
-                        ((now - last_flush_time) >= 5000));
-    
-    if (should_flush && tud_cdc_connected()) {
-        tud_cdc_write(response_buffer, response_idx);
-        tud_cdc_write_flush();
-        response_idx = 0;
-        last_flush_time = now;
+}
+
+// ============================================================================
+// Ferrum mode — PC-facing session (ferrum_session.c)
+// ============================================================================
+
+static void pc_write(const void *data, size_t len) {
+    if (!tud_cdc_connected()) return;
+    const uint8_t *p = data;
+    while (len) {
+        uint32_t n = tud_cdc_write(p, len);
+        if (n == 0) {
+            // CDC TX FIFO full: let TinyUSB drain it.
+            tud_task();
+            if (!tud_cdc_connected()) return;
+            continue;
+        }
+        p += n;
+        len -= n;
     }
+}
+
+static bool board1_line(const char *line, size_t len) {
+    // One DMA transfer per line, queued behind any transfer in flight.
+    uint8_t buf[FERRUM_LINE_MAX + 1];
+    if (len > FERRUM_LINE_MAX) return false;
+    memcpy(buf, line, len);
+    buf[len] = '\n';
+    hw_uart_tx_wait();
+    return hw_uart_send(buf, len + 1);
+}
+
+// Native KMBox text ("M x,y", "W n", "B mask") is not Ferrum syntax, so the
+// session hands it over as JUNK; Board 1 parses it. No PC output either way.
+static void ferrum_junk_line(const char *line, size_t len) {
+    if (len && (line[0] == 'M' || line[0] == 'W' || line[0] == 'B')) board1_line(line, len);
+}
+
+static const ferrum_session_io_t ferrum_io = {
+    .pc_write = pc_write,
+    .board1_line = board1_line,
+    .junk_line = ferrum_junk_line,
+};
+
+static uint8_t host_dialect(void) {
+    switch (current_api_mode) {
+    case API_MODE_FERRUM: return HOST_DIALECT_FERRUM;
+    case API_MODE_MAKCU:  return HOST_DIALECT_MAKCU;
+    default:              return HOST_DIALECT_KMBOX;
+    }
+}
+
+static void send_host_session(bool reset) {
+    uint8_t pkt[FAST_CMD_PACKET_SIZE];
+    fast_build_host_session(pkt, host_dialect(), reset ? HOST_SESSION_RESET : 0);
+    hw_uart_tx_wait();
+    send_uart_packet(pkt, sizeof(pkt));
+}
+
+#if ENABLE_MAKCU_PROTOCOL
+static const makcu_session_io_t makcu_io = {
+    .pc_write = pc_write,
+    .board1_line = board1_line,
+};
+#endif
+
+static api_mode_t next_api_mode(api_mode_t mode) {
+    mode = (api_mode_t)((mode + 1) % 3);
+#if !ENABLE_MAKCU_PROTOCOL
+    if (mode == API_MODE_MAKCU) mode = (api_mode_t)((mode + 1) % 3);
+#endif
+    return mode;
+}
+
+static void api_mode_changed(void) {
+    ferrum_session_port_open();
+#if ENABLE_MAKCU_PROTOCOL
+    makcu_session_port_open();
+#endif
+    cmd_buffer_idx = 0;
+    send_host_session(true);
+}
+
+static void cdc_task(void) {
+    static bool was_connected;
+    bool connected = tud_cdc_connected();
+    if (connected && !was_connected) {
+        // The PC opened the port: per-port state (echo, ferrum.output) resets.
+        ferrum_session_port_open();
+#if ENABLE_MAKCU_PROTOCOL
+        makcu_session_port_open();
+#endif
+        send_host_session(true);
+    }
+    was_connected = connected;
+
+#if ENABLE_MAKCU_PROTOCOL
+    if (current_api_mode == API_MODE_MAKCU) {
+        uint32_t now = to_ms_since_boot(get_absolute_time());
+        makcu_session_task(now);   // advances the clock input is stamped with
+        if (connected && tud_cdc_available()) {
+            uint8_t buf[256];
+            size_t space = makcu_session_space();
+            if (space > sizeof(buf)) space = sizeof(buf);
+            if (space) makcu_session_input(buf, tud_cdc_read(buf, (uint32_t)space));
+        }
+        makcu_session_task(now);
+        tud_cdc_write_flush();
+        return;
+    }
+#endif
+    if (current_api_mode != API_MODE_FERRUM) {
+        cdc_task_legacy();
+        return;
+    }
+    if (connected && tud_cdc_available()) {
+        uint8_t buf[256];
+        size_t space = ferrum_session_space();
+        if (space > sizeof(buf)) space = sizeof(buf);
+        if (space) ferrum_session_input(buf, tud_cdc_read(buf, (uint32_t)space));
+    }
+    ferrum_session_task(to_ms_since_boot(get_absolute_time()));
+    tud_cdc_write_flush();
 }
 
 // ============================================================================
@@ -1458,6 +1394,9 @@ int main(void) {
     set_sys_clock_khz(240000, true);
     
     stdio_init_all();
+    // The CDC port is the PC's protocol channel: debug printf must not reach
+    // it. The USB stdio driver stays linked for the 1200-baud reset.
+    stdio_set_driver_enabled(&stdio_usb, false);
     sleep_ms(100);
     
     // Initialize GPIO
@@ -1475,9 +1414,6 @@ int main(void) {
     hw_uart_bridge_init();  // Hardware UART with DMA (replaces PIO UART)
     latency_tracker_init(); // Initialize latency tracking
     
-    // Initialize Core1 translator
-    core1_translator_init();
-    
     // Initialize tracker
     tracker_init();
     
@@ -1485,6 +1421,12 @@ int main(void) {
     ws2812_put_rgb(LED_COLOR_BOOTING);
     set_status(STATUS_BOOTING);
     
+    // Ferrum session (PC side)
+    ferrum_session_init(&ferrum_io);
+#if ENABLE_MAKCU_PROTOCOL
+    makcu_session_init(&makcu_io);
+#endif
+
     // TinyUSB initialization - MUST happen early for CDC to enumerate
     tusb_init();
     
@@ -1553,9 +1495,8 @@ int main(void) {
         // Cycle API mode if requested by touch (middle zone)
         if (api_cycle_requested) {
             api_cycle_requested = false;
-            current_api_mode = (api_mode_t)((current_api_mode + 1) % 3);
-            ferrum_idx = 0;
-            ferrum_line[0] = '\0';
+            current_api_mode = next_api_mode(current_api_mode);
+            api_mode_changed();
             printf("[Bridge] Touch: API mode -> %d\n", (int)current_api_mode);
         }
         
@@ -1565,27 +1506,6 @@ int main(void) {
         if (kmbox_state != KMBOX_CONNECTED && (now - last_echo_test >= 2000)) {
             last_echo_test = now;
             send_uart_echo_test();
-        }
-        
-        // Dequeue translated commands from Core1 and send
-        uint8_t translated_packet[8];
-        while (core1_has_kmbox_commands()) {
-            if (core1_dequeue_kmbox_command(translated_packet)) {
-                // Core1 translator outputs 8-byte fast command packets
-                // Intercept 0x01 move packets → coalescer for humanization
-                if (translated_packet[0] == FAST_CMD_MOUSE_MOVE) {
-                    int16_t mx = (int16_t)(translated_packet[1] | (translated_packet[2] << 8));
-                    int16_t my = (int16_t)(translated_packet[3] | (translated_packet[4] << 8));
-                    if (mx != 0 || my != 0) {
-                        coalesce_move(mx, my);
-                    } else {
-                        // Button-only or wheel-only: send immediately
-                        send_uart_packet(translated_packet, 8);
-                    }
-                } else {
-                    send_uart_packet(translated_packet, 8);
-                }
-            }
         }
         
         // Send startup message once CDC is connected

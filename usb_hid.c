@@ -3,6 +3,9 @@
  */
 
 #include "usb_hid.h"
+#include "lib/kmbox-commands/ferrum_engine.h"
+#include "lib/kmbox-commands/makcu_engine.h"
+#include "hardware/structs/usb.h"
 #include "defines.h"
 #include "led_control.h"
 #include "lib/kmbox-commands/kmbox_commands.h"
@@ -1813,6 +1816,28 @@ static bool __not_in_flash_func(process_mouse_report_internal)(const hid_mouse_r
     return true;
 }
 
+// ferrum.output: a mouse report was queued for the Output PC. The frame is
+// the device's 11-bit SOF counter, extended to count upward without wrapping.
+static void ferrum_output_note(uint8_t buttons, int32_t x, int32_t y, int32_t wheel)
+{
+    makcu_engine_output_frame(x, y);   // km.getpos: reports the PC accepted
+    if (!ferrum_engine_active()) return;
+    static uint32_t frame;
+    static uint16_t last_sof;
+    uint16_t sof = (uint16_t)(usb_hw->sof_rd & USB_SOF_RD_BITS);
+    frame += (uint16_t)((sof - last_sof) & USB_SOF_RD_BITS);
+    last_sof = sof;
+    ferrum_engine_output_frame(frame, x, y, wheel, buttons);
+}
+
+// Keyboard report composed by the Ferrum engine (physical keys, masks and
+// injected keys). Returns false while the endpoint is busy; retry later.
+bool usb_hid_send_composed_keyboard(const uint8_t report[8])
+{
+    if (!tud_hid_n_ready(mouse_device_instance)) return false;
+    return tud_hid_n_report(mouse_device_instance, runtime_kbd_report_id, report, sizeof(hid_keyboard_report_t));
+}
+
 void __not_in_flash_func(process_kbd_report)(const hid_keyboard_report_t *report)
 {
     if (report == NULL)
@@ -2021,12 +2046,13 @@ void hid_device_task(void)
 
         // Send if there's any movement, wheel, OR button state to report.
         if (x != 0 || y != 0 || wheel != 0 || buttons != 0 || buttons_changed) {
+            bool sent;
             // Build raw report matching host mouse descriptor when available.
             if (using_16bit_output_override) {
                 uint8_t raw[16];
                 build_raw_mouse_report(raw, sizeof(raw), &output_mouse_layout_16bit,
                                        buttons, x, y, wheel, pan);
-                tud_hid_n_report(mouse_device_instance, REPORT_ID_MOUSE, raw, output_mouse_layout_16bit.report_size);
+                sent = tud_hid_n_report(mouse_device_instance, REPORT_ID_MOUSE, raw, output_mouse_layout_16bit.report_size);
             } else if (host_mouse_layout.valid && host_mouse_desc_len > 0) {
                 uint8_t raw[64];
                 uint8_t sz = host_mouse_layout.report_size;
@@ -2036,13 +2062,14 @@ void hid_device_task(void)
                                        buttons, x, y, wheel, pan);
 
                 uint8_t rid = host_mouse_layout.has_report_id ? host_mouse_layout.mouse_report_id : REPORT_ID_MOUSE;
-                tud_hid_n_report(mouse_device_instance, rid, raw, sz);
+                sent = tud_hid_n_report(mouse_device_instance, rid, raw, sz);
             } else {
                 // Clamp to int8 for standard HID mouse report
-                int8_t cx = (x > 127) ? 127 : ((x < -128) ? -128 : (int8_t)x);
-                int8_t cy = (y > 127) ? 127 : ((y < -128) ? -128 : (int8_t)y);
-                tud_hid_n_mouse_report(mouse_device_instance, REPORT_ID_MOUSE, buttons, cx, cy, wheel, pan);
+                x = (x > 127) ? 127 : ((x < -128) ? -128 : x);
+                y = (y > 127) ? 127 : ((y < -128) ? -128 : y);
+                sent = tud_hid_n_mouse_report(mouse_device_instance, REPORT_ID_MOUSE, buttons, (int8_t)x, (int8_t)y, wheel, pan);
             }
+            if (sent) ferrum_output_note(buttons, x, y, wheel);
             last_sent_buttons = buttons;
             was_active = true;
 
@@ -2069,11 +2096,12 @@ check_idle:
     if (was_active && tud_hid_n_ready(mouse_device_instance))
     {
         uint8_t current_buttons = kmbox_get_current_buttons();
+        bool sent;
         if (using_16bit_output_override) {
             uint8_t raw[16];
             build_raw_mouse_report(raw, sizeof(raw), &output_mouse_layout_16bit,
                                    current_buttons, 0, 0, 0, 0);
-            tud_hid_n_report(mouse_device_instance, REPORT_ID_MOUSE, raw, output_mouse_layout_16bit.report_size);
+            sent = tud_hid_n_report(mouse_device_instance, REPORT_ID_MOUSE, raw, output_mouse_layout_16bit.report_size);
         } else if (host_mouse_layout.valid && host_mouse_desc_len > 0) {
             uint8_t raw[64];
             uint8_t sz = host_mouse_layout.report_size;
@@ -2083,10 +2111,11 @@ check_idle:
                                    current_buttons, 0, 0, 0, 0);
 
             uint8_t rid = host_mouse_layout.has_report_id ? host_mouse_layout.mouse_report_id : REPORT_ID_MOUSE;
-            tud_hid_n_report(mouse_device_instance, rid, raw, sz);
+            sent = tud_hid_n_report(mouse_device_instance, rid, raw, sz);
         } else {
-            tud_hid_n_mouse_report(mouse_device_instance, REPORT_ID_MOUSE, current_buttons, 0, 0, 0, 0);
+            sent = tud_hid_n_mouse_report(mouse_device_instance, REPORT_ID_MOUSE, current_buttons, 0, 0, 0, 0);
         }
+        if (sent) ferrum_output_note(current_buttons, 0, 0, 0);
         last_sent_buttons = current_buttons;
         was_active = false;
         return;
@@ -2724,7 +2753,8 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
             }
 
             if (kbd_len >= (int)sizeof(hid_keyboard_report_t)) {
-                process_kbd_report((const hid_keyboard_report_t*)kbd_data);
+                if (!ferrum_engine_kb_physical(kbd_data))
+                    process_kbd_report((const hid_keyboard_report_t*)kbd_data);
             }
         }
         break;

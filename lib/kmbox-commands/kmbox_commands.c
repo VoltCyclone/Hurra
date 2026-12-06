@@ -87,16 +87,26 @@ typedef struct {
     int16_t dx;
     int16_t dy;
     uint32_t t_ms;
+    bool sw;        // software input (Move), not physical
 } movement_event_t;
 
 // Choose a reasonable size; even at high USB poll rates, 256 entries
 // comfortably covers >1000ms of movement samples.
 #define KMBOX_MOV_HISTORY_SIZE 256
 static movement_event_t g_mov_history[KMBOX_MOV_HISTORY_SIZE];
+
+// Physical-input locks (bit0 '+', bit1 '-') and scales per axis.
+static uint8_t g_axis_lock[KMBOX_AXIS_COUNT];
+static uint32_t g_axis_scale[KMBOX_AXIS_COUNT][2] = {
+    {KMBOX_SCALE_ONE, KMBOX_SCALE_ONE}, {KMBOX_SCALE_ONE, KMBOX_SCALE_ONE},
+    {KMBOX_SCALE_ONE, KMBOX_SCALE_ONE}};
+static int32_t g_axis_remainder[KMBOX_AXIS_COUNT];
+static kmbox_physical_observer_t g_physical_observer;
+static int32_t filter_axis(kmbox_axis_t axis, int32_t v);
 static uint16_t g_mov_head = 0;   // Next write position
 static uint16_t g_mov_count = 0;  // Number of valid entries
 
-static void record_movement_event(int16_t dx, int16_t dy, uint32_t now_ms)
+static void record_movement_event(int16_t dx, int16_t dy, uint32_t now_ms, bool sw)
 {
     // Ignore zero deltas to reduce noise
     if (dx == 0 && dy == 0) return;
@@ -104,13 +114,15 @@ static void record_movement_event(int16_t dx, int16_t dy, uint32_t now_ms)
     g_mov_history[g_mov_head].dx = dx;
     g_mov_history[g_mov_head].dy = dy;
     g_mov_history[g_mov_head].t_ms = now_ms;
+    g_mov_history[g_mov_head].sw = sw;
     g_mov_head = (uint16_t)((g_mov_head + 1) % KMBOX_MOV_HISTORY_SIZE);
     if (g_mov_count < KMBOX_MOV_HISTORY_SIZE) {
         g_mov_count++;
     }
 }
 
-static void sum_movement_since(uint32_t since_ms, uint32_t now_ms, int32_t *out_x, int32_t *out_y)
+static void sum_movement_since(uint32_t since_ms, uint32_t now_ms, bool include_sw,
+                               int32_t *out_x, int32_t *out_y)
 {
     (void)now_ms; // currently unused; kept for future precision improvements
     int32_t sx = 0, sy = 0;
@@ -123,9 +135,11 @@ static void sum_movement_since(uint32_t since_ms, uint32_t now_ms, int32_t *out_
     uint16_t remaining = g_mov_count;
     while (remaining--) {
         const movement_event_t *ev = &g_mov_history[idx];
-        if (ev->t_ms < since_ms) break; // older than window
-        sx += ev->dx;
-        sy += ev->dy;
+        if ((int32_t)(ev->t_ms - since_ms) < 0) break; // older than window
+        if (include_sw || !ev->sw) {
+            sx += ev->dx;
+            sy += ev->dy;
+        }
         idx--;
         if (idx < 0) idx = KMBOX_MOV_HISTORY_SIZE - 1;
     }
@@ -203,9 +217,12 @@ static void set_button_state(kmbox_button_t button, bool pressed, uint32_t curre
         btn_state->release_time = 0; // Indefinite press
         btn_state->is_clicking = false; // Cancel any ongoing click
     } else {
-        // Force button release for random duration
-        if (btn_state->is_forced && btn_state->is_pressed) {
+        // Force a release for a random 125-175 ms, then return to the
+        // physical state. This also overrides a physical press (spec:
+        // Set Button State), not only an earlier forced press.
+        {
             btn_state->is_pressed = false;
+            btn_state->is_forced = true;
             btn_state->release_time = current_time_ms + get_random_release_time();
             // Zero is reserved for an indefinite press; defer this rare deadline
             // by one millisecond if it lands exactly on the clock rollover.
@@ -400,7 +417,7 @@ static void parse_command(const char* cmd, uint32_t current_time_ms)
         uint32_t now = current_time_ms;
         uint32_t since = now - (uint32_t)duration;
         int32_t sx = 0, sy = 0;
-        sum_movement_since(since, now, &sx, &sy);
+        sum_movement_since(since, now, true, &sx, &sy);
 
         // Output format: (x, y) then prompt
         reply_printf("(%ld, %ld)\r\n>>> ", (long)sx, (long)sy);
@@ -513,7 +530,7 @@ static void parse_command(const char* cmd, uint32_t current_time_ms)
         size_t arg_len = paren_end - arg_start;
         if (arg_len == 0) {
             // No argument - return lock state with result
-            reply_printf("%d\r\n>>> ", g_kmbox_state.lock_mx ? 1 : 0);
+            reply_printf("%d\r\n>>> ", kmbox_get_lock_mx() ? 1 : 0);
             return;
         }
         
@@ -533,7 +550,7 @@ static void parse_command(const char* cmd, uint32_t current_time_ms)
         }
         
         // Set lock state
-        g_kmbox_state.lock_mx = (state == 1);
+        kmbox_set_axis_lock_dir(KMBOX_AXIS_X, state == 1 ? KMBOX_DIR_BOTH : 0);
         
         // Send the prompt
         reply_printf(">>> ");
@@ -554,7 +571,7 @@ static void parse_command(const char* cmd, uint32_t current_time_ms)
         size_t arg_len = paren_end - arg_start;
         if (arg_len == 0) {
             // No argument - return lock state with result
-            reply_printf("%d\r\n>>> ", g_kmbox_state.lock_my ? 1 : 0);
+            reply_printf("%d\r\n>>> ", kmbox_get_lock_my() ? 1 : 0);
             return;
         }
         
@@ -574,7 +591,7 @@ static void parse_command(const char* cmd, uint32_t current_time_ms)
         }
         
         // Set lock state
-        g_kmbox_state.lock_my = (state == 1);
+        kmbox_set_axis_lock_dir(KMBOX_AXIS_Y, state == 1 ? KMBOX_DIR_BOTH : 0);
         
         // Send the prompt
         reply_printf(">>> ");
@@ -833,7 +850,7 @@ void kmbox_commands_init(void)
     
     // Debug: Log initial axis lock states
     printf("KMBox initialized - lock_mx=%d, lock_my=%d\n", 
-           g_kmbox_state.lock_mx ? 1 : 0, g_kmbox_state.lock_my ? 1 : 0);
+           g_kmbox_state.lock_mx ? 1 : 0, kmbox_get_lock_my() ? 1 : 0);
 }
 
 void kmbox_process_serial_char(char c, uint32_t current_time_ms)
@@ -968,9 +985,9 @@ void kmbox_update_states(uint32_t current_time_ms)
                 btn->click_release_start = 0;
                 btn->click_end_time = 0;
                 
-                // Restore physical button state
+                // Restore physical button state (masked while locked)
                 bool physical_pressed = (g_kmbox_state.physical_buttons & 0x01) != 0;
-                btn->is_pressed = physical_pressed;
+                btn->is_pressed = physical_pressed && !btn->is_locked;
             } else if ((int32_t)(current_time_ms - btn->click_release_start) >= 0) {
                 // In release phase of click
                 btn->is_pressed = false;
@@ -984,17 +1001,14 @@ void kmbox_update_states(uint32_t current_time_ms)
                 btn->is_forced = false;
                 btn->release_time = 0;
                 
-                // Restore physical button state (unless locked)
-                if (!btn->is_locked) {
-                    bool physical_pressed = (g_kmbox_state.physical_buttons & 0x01) != 0;
-                    btn->is_pressed = physical_pressed;
-                }
+                // Restore physical button state (masked while locked)
+                btn->is_pressed = (g_kmbox_state.physical_buttons & 0x01) != 0 && !btn->is_locked;
             }
         }
         // Update non-forced button states from physical state (unless locked)
-        else if (!btn->is_forced && !btn->is_locked) {
+        else if (!btn->is_forced) {
             bool physical_pressed = (g_kmbox_state.physical_buttons & 0x01) != 0;
-            btn->is_pressed = physical_pressed;
+            btn->is_pressed = physical_pressed && !btn->is_locked;
         }
     }
     
@@ -1011,9 +1025,9 @@ void kmbox_update_states(uint32_t current_time_ms)
                 btn->click_release_start = 0;
                 btn->click_end_time = 0;
                 
-                // Restore physical button state
+                // Restore physical button state (masked while locked)
                 bool physical_pressed = (g_kmbox_state.physical_buttons & 0x02) != 0;
-                btn->is_pressed = physical_pressed;
+                btn->is_pressed = physical_pressed && !btn->is_locked;
             } else if ((int32_t)(current_time_ms - btn->click_release_start) >= 0) {
                 // In release phase of click
                 btn->is_pressed = false;
@@ -1027,17 +1041,14 @@ void kmbox_update_states(uint32_t current_time_ms)
                 btn->is_forced = false;
                 btn->release_time = 0;
                 
-                // Restore physical button state (unless locked)
-                if (!btn->is_locked) {
-                    bool physical_pressed = (g_kmbox_state.physical_buttons & 0x02) != 0;
-                    btn->is_pressed = physical_pressed;
-                }
+                // Restore physical button state (masked while locked)
+                btn->is_pressed = (g_kmbox_state.physical_buttons & 0x02) != 0 && !btn->is_locked;
             }
         }
         // Update non-forced button states from physical state (unless locked)
-        else if (!btn->is_forced && !btn->is_locked) {
+        else if (!btn->is_forced) {
             bool physical_pressed = (g_kmbox_state.physical_buttons & 0x02) != 0;
-            btn->is_pressed = physical_pressed;
+            btn->is_pressed = physical_pressed && !btn->is_locked;
         }
     }
     
@@ -1054,9 +1065,9 @@ void kmbox_update_states(uint32_t current_time_ms)
                 btn->click_release_start = 0;
                 btn->click_end_time = 0;
                 
-                // Restore physical button state
+                // Restore physical button state (masked while locked)
                 bool physical_pressed = (g_kmbox_state.physical_buttons & 0x04) != 0;
-                btn->is_pressed = physical_pressed;
+                btn->is_pressed = physical_pressed && !btn->is_locked;
             } else if ((int32_t)(current_time_ms - btn->click_release_start) >= 0) {
                 // In release phase of click
                 btn->is_pressed = false;
@@ -1070,17 +1081,14 @@ void kmbox_update_states(uint32_t current_time_ms)
                 btn->is_forced = false;
                 btn->release_time = 0;
                 
-                // Restore physical button state (unless locked)
-                if (!btn->is_locked) {
-                    bool physical_pressed = (g_kmbox_state.physical_buttons & 0x04) != 0;
-                    btn->is_pressed = physical_pressed;
-                }
+                // Restore physical button state (masked while locked)
+                btn->is_pressed = (g_kmbox_state.physical_buttons & 0x04) != 0 && !btn->is_locked;
             }
         }
         // Update non-forced button states from physical state (unless locked)
-        else if (!btn->is_forced && !btn->is_locked) {
+        else if (!btn->is_forced) {
             bool physical_pressed = (g_kmbox_state.physical_buttons & 0x04) != 0;
-            btn->is_pressed = physical_pressed;
+            btn->is_pressed = physical_pressed && !btn->is_locked;
         }
     }
     
@@ -1097,9 +1105,9 @@ void kmbox_update_states(uint32_t current_time_ms)
                 btn->click_release_start = 0;
                 btn->click_end_time = 0;
                 
-                // Restore physical button state
+                // Restore physical button state (masked while locked)
                 bool physical_pressed = (g_kmbox_state.physical_buttons & 0x08) != 0;
-                btn->is_pressed = physical_pressed;
+                btn->is_pressed = physical_pressed && !btn->is_locked;
             } else if ((int32_t)(current_time_ms - btn->click_release_start) >= 0) {
                 // In release phase of click
                 btn->is_pressed = false;
@@ -1113,17 +1121,14 @@ void kmbox_update_states(uint32_t current_time_ms)
                 btn->is_forced = false;
                 btn->release_time = 0;
                 
-                // Restore physical button state (unless locked)
-                if (!btn->is_locked) {
-                    bool physical_pressed = (g_kmbox_state.physical_buttons & 0x08) != 0;
-                    btn->is_pressed = physical_pressed;
-                }
+                // Restore physical button state (masked while locked)
+                btn->is_pressed = (g_kmbox_state.physical_buttons & 0x08) != 0 && !btn->is_locked;
             }
         }
         // Update non-forced button states from physical state (unless locked)
-        else if (!btn->is_forced && !btn->is_locked) {
+        else if (!btn->is_forced) {
             bool physical_pressed = (g_kmbox_state.physical_buttons & 0x08) != 0;
-            btn->is_pressed = physical_pressed;
+            btn->is_pressed = physical_pressed && !btn->is_locked;
         }
     }
     
@@ -1140,9 +1145,9 @@ void kmbox_update_states(uint32_t current_time_ms)
                 btn->click_release_start = 0;
                 btn->click_end_time = 0;
                 
-                // Restore physical button state
+                // Restore physical button state (masked while locked)
                 bool physical_pressed = (g_kmbox_state.physical_buttons & 0x10) != 0;
-                btn->is_pressed = physical_pressed;
+                btn->is_pressed = physical_pressed && !btn->is_locked;
             } else if ((int32_t)(current_time_ms - btn->click_release_start) >= 0) {
                 // In release phase of click
                 btn->is_pressed = false;
@@ -1156,17 +1161,14 @@ void kmbox_update_states(uint32_t current_time_ms)
                 btn->is_forced = false;
                 btn->release_time = 0;
                 
-                // Restore physical button state (unless locked)
-                if (!btn->is_locked) {
-                    bool physical_pressed = (g_kmbox_state.physical_buttons & 0x10) != 0;
-                    btn->is_pressed = physical_pressed;
-                }
+                // Restore physical button state (masked while locked)
+                btn->is_pressed = (g_kmbox_state.physical_buttons & 0x10) != 0 && !btn->is_locked;
             }
         }
         // Update non-forced button states from physical state (unless locked)
-        else if (!btn->is_forced && !btn->is_locked) {
+        else if (!btn->is_forced) {
             bool physical_pressed = (g_kmbox_state.physical_buttons & 0x10) != 0;
-            btn->is_pressed = physical_pressed;
+            btn->is_pressed = physical_pressed && !btn->is_locked;
         }
     }
     
@@ -1300,15 +1302,12 @@ void kmbox_add_mouse_movement(int16_t x, int16_t y)
     
     uint32_t irq = spin_lock_blocking(g_acc_spinlock);
     
-    // Apply axis locks
-    if (!g_kmbox_state.lock_mx) {
-        g_kmbox_state.mouse_x_accumulator += x;
-        ax = x;
-    }
-    if (!g_kmbox_state.lock_my) {
-        g_kmbox_state.mouse_y_accumulator += y;
-        ay = y;
-    }
+    // Axis locks mask physical input only; software movement always passes
+    // (Ferrum spec: Lock; same for the KMBox B Legacy API).
+    g_kmbox_state.mouse_x_accumulator += x;
+    g_kmbox_state.mouse_y_accumulator += y;
+    ax = x;
+    ay = y;
     
     // Clamp accumulators to prevent unbounded growth
     if (g_kmbox_state.mouse_x_accumulator > 4096) g_kmbox_state.mouse_x_accumulator = 4096;
@@ -1318,8 +1317,7 @@ void kmbox_add_mouse_movement(int16_t x, int16_t y)
     
     spin_unlock(g_acc_spinlock, irq);
 
-    // Record actual movement applied (post-lock) using the latest known time
-    record_movement_event(ax, ay, g_kmbox_state.last_update_time);
+    record_movement_event(ax, ay, g_kmbox_state.last_update_time, true);
 }
 
 void kmbox_add_wheel_movement(int8_t wheel)
@@ -1342,18 +1340,21 @@ void kmbox_add_pan_movement(int8_t pan)
 
 void kmbox_accumulate_mouse(int16_t x, int16_t y, int8_t wheel, int8_t pan)
 {
-    int16_t ax = 0, ay = 0;
+    // Callbacks and catch_xy see the physical input before locks and scales.
+    kmbox_physical_observer_t obs = __atomic_load_n(&g_physical_observer, __ATOMIC_ACQUIRE);
+    if (obs && (x || y || wheel)) obs(KMBOX_PHYS_AXES, x, y, wheel);
+    record_movement_event(x, y, g_kmbox_state.last_update_time, false);
+
+    int32_t sx = filter_axis(KMBOX_AXIS_X, x);
+    int32_t sy = filter_axis(KMBOX_AXIS_Y, y);
+    int32_t sw = filter_axis(KMBOX_AXIS_W, wheel);
+    if (sw > 127) sw = 127; else if (sw < -128) sw = -128;
+    wheel = (int8_t)sw;
 
     uint32_t irq = spin_lock_blocking(g_acc_spinlock);
 
-    if (!g_kmbox_state.lock_mx) {
-        g_kmbox_state.mouse_x_accumulator += x;
-        ax = x;
-    }
-    if (!g_kmbox_state.lock_my) {
-        g_kmbox_state.mouse_y_accumulator += y;
-        ay = y;
-    }
+    g_kmbox_state.mouse_x_accumulator += sx;
+    g_kmbox_state.mouse_y_accumulator += sy;
 
     if (g_kmbox_state.mouse_x_accumulator > 4096)
         g_kmbox_state.mouse_x_accumulator = 4096;
@@ -1377,8 +1378,6 @@ void kmbox_accumulate_mouse(int16_t x, int16_t y, int8_t wheel, int8_t pan)
         g_kmbox_state.pan_accumulator = -1000;
 
     spin_unlock(g_acc_spinlock, irq);
-
-    record_movement_event(ax, ay, g_kmbox_state.last_update_time);
 }
 
 bool kmbox_has_pending_movement(void)
@@ -1488,18 +1487,121 @@ bool kmbox_try_drain_mouse_16(uint8_t last_sent_buttons,
 
 void kmbox_set_axis_lock(bool lock_x, bool lock_y)
 {
-    g_kmbox_state.lock_mx = lock_x;
-    g_kmbox_state.lock_my = lock_y;
+    kmbox_set_axis_lock_dir(KMBOX_AXIS_X, lock_x ? KMBOX_DIR_BOTH : 0);
+    kmbox_set_axis_lock_dir(KMBOX_AXIS_Y, lock_y ? KMBOX_DIR_BOTH : 0);
 }
 
 bool kmbox_get_lock_mx(void)
 {
-    return g_kmbox_state.lock_mx;
+    return kmbox_get_axis_lock_dir(KMBOX_AXIS_X) == KMBOX_DIR_BOTH;
 }
 
 bool kmbox_get_lock_my(void)
 {
-    return g_kmbox_state.lock_my;
+    return kmbox_get_axis_lock_dir(KMBOX_AXIS_Y) == KMBOX_DIR_BOTH;
+}
+
+//--------------------------------------------------------------------+
+// Physical input filters (Ferrum: Lock, Directional Locks, Scale)
+//--------------------------------------------------------------------+
+
+void kmbox_set_axis_lock_dir(kmbox_axis_t axis, uint8_t dirs)
+{
+    if (axis >= KMBOX_AXIS_COUNT) return;
+    __atomic_store_n(&g_axis_lock[axis], (uint8_t)(dirs & KMBOX_DIR_BOTH), __ATOMIC_RELEASE);
+    if (axis == KMBOX_AXIS_X) g_kmbox_state.lock_mx = (dirs & KMBOX_DIR_BOTH) == KMBOX_DIR_BOTH;
+    if (axis == KMBOX_AXIS_Y) g_kmbox_state.lock_my = (dirs & KMBOX_DIR_BOTH) == KMBOX_DIR_BOTH;
+}
+
+uint8_t kmbox_get_axis_lock_dir(kmbox_axis_t axis)
+{
+    if (axis >= KMBOX_AXIS_COUNT) return 0;
+    return __atomic_load_n(&g_axis_lock[axis], __ATOMIC_ACQUIRE);
+}
+
+void kmbox_set_axis_scale(kmbox_axis_t axis, uint8_t dirs, uint32_t millionths)
+{
+    if (axis >= KMBOX_AXIS_COUNT) return;
+    if (dirs & KMBOX_DIR_POS) __atomic_store_n(&g_axis_scale[axis][0], millionths, __ATOMIC_RELEASE);
+    if (dirs & KMBOX_DIR_NEG) __atomic_store_n(&g_axis_scale[axis][1], millionths, __ATOMIC_RELEASE);
+}
+
+uint32_t kmbox_get_axis_scale(kmbox_axis_t axis, bool negative)
+{
+    if (axis >= KMBOX_AXIS_COUNT) return KMBOX_SCALE_ONE;
+    return __atomic_load_n(&g_axis_scale[axis][negative ? 1 : 0], __ATOMIC_ACQUIRE);
+}
+
+// Lock and scale one physical axis value. Fractions carry over between
+// reports so a scale of 0.5 still moves 1 unit per 2 physical units.
+// Only the physical input path (one producer) calls this.
+static int32_t filter_axis(kmbox_axis_t axis, int32_t v)
+{
+    if (v == 0) return 0;
+    bool neg = v < 0;
+    uint8_t locked = __atomic_load_n(&g_axis_lock[axis], __ATOMIC_ACQUIRE);
+    if (locked & (neg ? KMBOX_DIR_NEG : KMBOX_DIR_POS)) return 0;
+    uint32_t scale = __atomic_load_n(&g_axis_scale[axis][neg ? 1 : 0], __ATOMIC_ACQUIRE);
+    if (scale == KMBOX_SCALE_ONE) return v;
+    int64_t total = (int64_t)v * scale + g_axis_remainder[axis];
+    int64_t out = total / KMBOX_SCALE_ONE;        // truncates toward zero
+    g_axis_remainder[axis] = (int32_t)(total - out * KMBOX_SCALE_ONE);
+    if (out > 32767) out = 32767; else if (out < -32768) out = -32768;
+    return (int32_t)out;
+}
+
+void kmbox_set_physical_observer(kmbox_physical_observer_t observer)
+{
+    __atomic_store_n(&g_physical_observer, observer, __ATOMIC_RELEASE);
+}
+
+uint8_t kmbox_get_physical_buttons(void)
+{
+    return __atomic_load_n(&g_kmbox_state.physical_buttons, __ATOMIC_ACQUIRE);
+}
+
+void kmbox_set_button(kmbox_button_t button, bool pressed, bool timed_release, uint32_t now_ms)
+{
+    if (button >= KMBOX_BUTTON_COUNT) return;
+    if (pressed || timed_release) {
+        set_button_state(button, pressed, now_ms);
+        return;
+    }
+    // ferrum.no_button_release: a release only removes the forced press.
+    button_state_t *b = &g_kmbox_state.buttons[button];
+    b->is_clicking = false;
+    b->is_forced = false;
+    b->release_time = 0;
+    b->is_pressed = (g_kmbox_state.physical_buttons & (1u << button)) && !b->is_locked;
+}
+
+uint8_t kmbox_get_injected_buttons(void)
+{
+    // Software-pressed buttons: forced presses, clicks in their press phase,
+    // and buttons carried by fast move packets.
+    uint8_t m = __atomic_load_n(&g_injected_buttons, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < KMBOX_BUTTON_COUNT; i++) {
+        const button_state_t *b = &g_kmbox_state.buttons[i];
+        if (b->is_forced && b->is_pressed) m |= (uint8_t)(1u << i);
+    }
+    return m;
+}
+
+void kmbox_set_button_lock(kmbox_button_t button, bool locked)
+{
+    set_button_lock(button, locked);
+}
+
+bool kmbox_get_button_lock(kmbox_button_t button)
+{
+    return get_button_lock(button);
+}
+
+void kmbox_catch_xy(uint32_t duration_ms, bool include_sw, uint32_t now_ms,
+                    int32_t *x, int32_t *y)
+{
+    if (duration_ms > 1000) duration_ms = 1000;
+    sum_movement_since(now_ms - duration_ms, now_ms, include_sw, x, y);
 }
 
 void kmbox_set_monitor_enabled(bool enabled)
@@ -1681,5 +1783,8 @@ void kmbox_transform_movement(int16_t in_x, int16_t in_y, int16_t *out_x, int16_
 
 void kmbox_update_physical_buttons(uint8_t physical_buttons)
 {
-    g_kmbox_state.physical_buttons = physical_buttons;
+    uint8_t prev = g_kmbox_state.physical_buttons;
+    __atomic_store_n(&g_kmbox_state.physical_buttons, physical_buttons, __ATOMIC_RELEASE);
+    kmbox_physical_observer_t obs = __atomic_load_n(&g_physical_observer, __ATOMIC_ACQUIRE);
+    if (obs && prev != physical_buttons) obs(KMBOX_PHYS_BUTTONS, physical_buttons, 0, 0);
 }

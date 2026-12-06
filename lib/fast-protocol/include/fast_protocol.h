@@ -43,6 +43,8 @@
 #define FAST_CMD_XBOX_STICK_R   0x23    // Xbox right stick X/Y
 #define FAST_CMD_XBOX_RELEASE   0x27    // Xbox clear all injection overrides
 #define FAST_CMD_XBOX_STATUS    0x28    // Xbox console mode status report
+#define FAST_CMD_HOST_SESSION   0x13    // [cmd][dialect][flags][pad*5]: PC-facing text dialect
+#define FAST_RSP_HOST_TEXT      0xFB    // Board 1 -> bridge: [0xFB][kind][len lo][len hi][text]
 #define FAST_CMD_SYNC           0xFC    // Clock synchronization
 #define FAST_CMD_RESPONSE       0xFD    // Generic response
 #define FAST_CMD_PING           0xFE    // Keepalive ping
@@ -215,6 +217,40 @@ static inline size_t fast_build_smooth_config(uint8_t *buf, uint8_t max_per_fram
     buf[1] = max_per_frame;
     buf[2] = vel_match;
     return FAST_CMD_PACKET_SIZE;
+}
+
+// ============================================================================
+// Host text link
+// ============================================================================
+// The bridge owns the PC's serial port. Board 1 owns the input state, so it
+// runs the text command engines. Text it produces for the PC travels back as
+// FAST_RSP_HOST_TEXT frames, which are binary-safe: the Ferrum button
+// callback carries a raw bitmap byte that can equal CR, LF or a packet leader.
+
+#define HOST_DIALECT_KMBOX   0   // KMBox B legacy text parser
+#define HOST_DIALECT_FERRUM  1   // Ferrum KM API (ferrum-parser)
+#define HOST_DIALECT_MAKCU   2   // MAKCU V4 text API
+
+#define HOST_SESSION_RESET   0x01  // PC (re)opened the port: per-port state to defaults
+
+#define HOST_TEXT_RESULT     0   // The result for one forwarded line (may be empty)
+#define HOST_TEXT_ASYNC      1   // Callback / unsolicited text, relayed as is
+#define HOST_TEXT_HDR        4
+#define HOST_TEXT_MAX        252   // Largest payload of one frame (Board 1 TX record is 256)
+
+static inline size_t fast_build_host_session(uint8_t *buf, uint8_t dialect, uint8_t flags) {
+    memset(buf, 0, FAST_CMD_PACKET_SIZE);
+    buf[0] = FAST_CMD_HOST_SESSION;
+    buf[1] = dialect;
+    buf[2] = flags;
+    return FAST_CMD_PACKET_SIZE;
+}
+
+static inline void host_text_header(uint8_t *hdr, uint8_t kind, uint16_t len) {
+    hdr[0] = FAST_RSP_HOST_TEXT;
+    hdr[1] = kind;
+    hdr[2] = (uint8_t)len;
+    hdr[3] = (uint8_t)(len >> 8);
 }
 
 #endif // FAST_PROTOCOL_H

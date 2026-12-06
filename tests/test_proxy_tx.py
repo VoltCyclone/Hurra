@@ -29,6 +29,7 @@ prefix = r'''
 #include <pthread.h>
 #include <sched.h>
 #include "hardware/sync.h"
+#include "fast_protocol.h"
 #include "kmbox_commands.c"
 #define __not_in_flash_func(x) x
 static void __dmb(void) {}
@@ -89,13 +90,14 @@ int main(void) {
     const uint8_t binary[] = {0xFD, 0, 1, 2, 3, 4, 5, 6};
     assert(uart_send_bytes(binary, sizeof(binary)));
     kmbox_commands_init();
-    kmbox_set_output_callback(command_reply_write);
+    kmbox_set_output_callback(legacy_reply_write);
     kmbox_process_serial_line("km.monitor()", 12, "\n", 1, 100);
     drain();
-    assert(output_len == 7 + 8 + 7);
+    // PC-bound text from the KMBox parser travels as a FAST_RSP_HOST_TEXT frame.
+    assert(output_len == 7 + 8 + 4 + 7);
     assert(memcmp(output, "HELLO\r\n", 7) == 0);
     assert(memcmp(output + 7, binary, 8) == 0);
-    assert(memcmp(output + 15, "0\r\n>>> ", 7) == 0);
+    assert(memcmp(output + 15, "\xFB\x01\x07\x00" "0\r\n>>> ", 11) == 0);
 
     reset();
     for (unsigned i = 0; i < UART_TX_RECORD_COUNT - 1; i++) kmbox_send_response("A");
@@ -163,9 +165,10 @@ static void spin_unlock(spin_lock_t *p, uint32_t save) {(void)save; pthread_mute
     binary = temp / 'test'
     unit.write_text(prefix + queue_state + '\n'.join(function(f) for f in [
         'tx_service_locked', 'tx_service', 'on_uart_irq', 'uart_enqueue_record',
-        'uart_send_bytes', 'command_reply_write', 'kmbox_send_response', 'kmbox_get_tx_dropped_bytes']) + test)
+        'uart_send_bytes', 'host_text_send', 'legacy_reply_write', 'kmbox_send_response', 'kmbox_get_tx_dropped_bytes']) + test)
     subprocess.run(['cc', '-std=c11', '-pthread', '-fsanitize=address,undefined', f'-I{temp}',
                     f'-I{ROOT / "lib/kmbox-commands"}', f'-I{ROOT / "lib/hid-defs/include"}',
+                    f'-I{ROOT / "lib/fast-protocol/include"}',
                     str(unit), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
     print('Proxy reply routing, record integrity, IRQ/DMA handoff, and concurrent producers: passed')
